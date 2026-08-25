@@ -1,31 +1,35 @@
-import { CreateVariableRequestDto } from '@n8n/api-types';
+import { CreateVariableRequestDto, UpdateVariableRequestDto } from '@n8n/api-types';
 import type { AuthenticatedRequest } from '@n8n/db';
-import { VariablesRepository } from '@n8n/db';
 import { Container } from '@n8n/di';
-import type { Response } from 'express';
 
+import { VariablesController } from '@/environments.ee/variables/variables.controller.ee';
+import { VariablesService } from '@/environments.ee/variables/variables.service.ee';
+import { BadRequestError } from '@/errors/response-errors/bad-request.error';
+import type { VariablesRequest } from '@/requests';
+
+import type { PublicAPIEndpoint } from '../../shared/handler.types';
 import {
 	apiKeyHasScopeWithGlobalScopeFallback,
 	isLicensed,
 	validCursor,
 } from '../../shared/middlewares/global.middleware';
-import { encodeNextCursor } from '../../shared/services/pagination.service';
+import { paginateArray } from '../../shared/services/pagination.service';
 
-import { VariablesController } from '@/environments.ee/variables/variables.controller.ee';
-import type { PaginatedRequest } from '@/public-api/types';
-import type { VariablesRequest } from '@/requests';
+type VariablesHandlers = {
+	createVariable: PublicAPIEndpoint<AuthenticatedRequest>;
+	updateVariable: PublicAPIEndpoint<AuthenticatedRequest<{ id: string }>>;
+	deleteVariable: PublicAPIEndpoint<AuthenticatedRequest<{ id: string }>>;
+	getVariables: PublicAPIEndpoint<VariablesRequest.GetAll>;
+};
 
-type Delete = VariablesRequest.Delete;
-type GetAll = PaginatedRequest;
-
-export = {
+const variablesHandlers: VariablesHandlers = {
 	createVariable: [
 		isLicensed('feat:variables'),
 		apiKeyHasScopeWithGlobalScopeFallback({ scope: 'variable:create' }),
-		async (req: AuthenticatedRequest, res: Response) => {
+		async (req, res) => {
 			const payload = CreateVariableRequestDto.safeParse(req.body);
 			if (payload.error) {
-				return res.status(400).json(payload.error.errors[0]);
+				throw new BadRequestError(payload.error.errors[0]?.message ?? 'Invalid request body');
 			}
 			await Container.get(VariablesController).createVariable(req, res, payload.data);
 
@@ -35,10 +39,10 @@ export = {
 	updateVariable: [
 		isLicensed('feat:variables'),
 		apiKeyHasScopeWithGlobalScopeFallback({ scope: 'variable:update' }),
-		async (req: AuthenticatedRequest<{ id: string }>, res: Response) => {
-			const payload = CreateVariableRequestDto.safeParse(req.body);
+		async (req, res) => {
+			const payload = UpdateVariableRequestDto.safeParse(req.body);
 			if (payload.error) {
-				return res.status(400).json(payload.error.errors[0]);
+				throw new BadRequestError(payload.error.errors[0]?.message ?? 'Invalid request body');
 			}
 			await Container.get(VariablesController).updateVariable(req, res, payload.data);
 
@@ -48,7 +52,7 @@ export = {
 	deleteVariable: [
 		isLicensed('feat:variables'),
 		apiKeyHasScopeWithGlobalScopeFallback({ scope: 'variable:delete' }),
-		async (req: Delete, res: Response) => {
+		async (req, res) => {
 			await Container.get(VariablesController).deleteVariable(req);
 
 			return res.status(204).send();
@@ -58,22 +62,17 @@ export = {
 		isLicensed('feat:variables'),
 		apiKeyHasScopeWithGlobalScopeFallback({ scope: 'variable:list' }),
 		validCursor,
-		async (req: GetAll, res: Response) => {
-			const { offset = 0, limit = 100 } = req.query;
+		async (req, res) => {
+			const { offset = 0, limit = 100, projectId, state } = req.query;
 
-			const [variables, count] = await Container.get(VariablesRepository).findAndCount({
-				skip: offset,
-				take: limit,
+			const variables = await Container.get(VariablesService).getAllForUser(req.user, {
+				state,
+				projectId: projectId === 'null' ? null : projectId,
 			});
 
-			return res.json({
-				data: variables,
-				nextCursor: encodeNextCursor({
-					offset,
-					limit,
-					numberOfTotalRecords: count,
-				}),
-			});
+			return res.json(paginateArray(variables, { offset, limit }));
 		},
 	],
 };
+
+export = variablesHandlers;

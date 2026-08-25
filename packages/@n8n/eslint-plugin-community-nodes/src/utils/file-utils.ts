@@ -1,7 +1,9 @@
-import { readFileSync, existsSync } from 'node:fs';
+import type { TSESTree } from '@typescript-eslint/typescript-estree';
+import { parse, simpleTraverse, AST_NODE_TYPES } from '@typescript-eslint/typescript-estree';
+import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import * as path from 'node:path';
 import { dirname, parse as parsePath } from 'node:path';
-import { parse, simpleTraverse, TSESTree } from '@typescript-eslint/typescript-estree';
+
 import {
 	isCredentialTypeClass,
 	isNodeTypeClass,
@@ -9,6 +11,7 @@ import {
 	getStringLiteralValue,
 	findArrayLiteralProperty,
 	extractCredentialInfoFromArray,
+	findSimilarStrings,
 } from './ast-utils.js';
 
 /**
@@ -46,11 +49,11 @@ export function safeJoinPath(parentPath: string, ...paths: string[]): string {
 }
 
 export function findPackageJson(startPath: string): string | null {
-	let currentDir = startPath;
+	let currentDir = path.dirname(startPath);
 
 	while (parsePath(currentDir).dir !== parsePath(currentDir).root) {
 		const testPath = safeJoinPath(currentDir, 'package.json');
-		if (existsSync(testPath)) {
+		if (fileExistsWithCaseSync(testPath)) {
 			return testPath;
 		}
 
@@ -60,13 +63,48 @@ export function findPackageJson(startPath: string): string | null {
 	return null;
 }
 
-function readPackageJsonN8n(packageJsonPath: string): any {
+interface PackageJsonN8n {
+	credentials?: string[];
+	nodes?: string[];
+	[key: string]: unknown;
+}
+
+function isValidPackageJson(obj: unknown): obj is { n8n?: PackageJsonN8n } {
+	return typeof obj === 'object' && obj !== null;
+}
+
+function readPackageJsonRaw(packageJsonPath: string): Record<string, unknown> | null {
 	try {
-		const packageJson = JSON.parse(readFileSync(packageJsonPath, 'utf8'));
-		return packageJson.n8n || {};
+		const content = readFileSync(packageJsonPath, 'utf8');
+		const parsed: unknown = JSON.parse(content);
+		return isValidPackageJson(parsed) ? (parsed as Record<string, unknown>) : null;
 	} catch {
-		return {};
+		return null;
 	}
+}
+
+function readPackageJsonN8n(packageJsonPath: string): PackageJsonN8n {
+	const parsed = readPackageJsonRaw(packageJsonPath);
+	if (parsed) {
+		const n8n = parsed.n8n;
+		return typeof n8n === 'object' && n8n !== null ? (n8n as PackageJsonN8n) : {};
+	}
+	return {};
+}
+
+/**
+ * Returns the set of package names listed under `devDependencies` in the given
+ * package.json. Dev dependencies are never installed at runtime on n8n Cloud
+ * (only the built `dist/` is shipped), so importing them is not a runtime
+ * dependency concern and is permitted by `no-restricted-imports`.
+ */
+export function readPackageJsonDevDependencies(packageJsonPath: string | null): Set<string> {
+	if (!packageJsonPath) return new Set();
+	const parsed = readPackageJsonRaw(packageJsonPath);
+	if (!parsed) return new Set();
+	const devDeps = parsed.devDependencies;
+	if (typeof devDeps !== 'object' || devDeps === null) return new Set();
+	return new Set(Object.keys(devDeps as Record<string, unknown>));
 }
 
 function resolveN8nFilePaths(packageJsonPath: string, filePaths: string[]): string[] {
@@ -87,7 +125,7 @@ function resolveN8nFilePaths(packageJsonPath: string, filePaths: string[]): stri
 
 export function readPackageJsonCredentials(packageJsonPath: string): Set<string> {
 	const n8nConfig = readPackageJsonN8n(packageJsonPath);
-	const credentialPaths = n8nConfig.credentials || [];
+	const credentialPaths = n8nConfig.credentials ?? [];
 	const credentialFiles = resolveN8nFilePaths(packageJsonPath, credentialPaths);
 	const credentialNames: string[] = [];
 
@@ -117,7 +155,7 @@ export function extractCredentialNameFromFile(credentialFilePath: string): strin
 
 		simpleTraverse(ast, {
 			enter(node: TSESTree.Node) {
-				if (node.type === 'ClassDeclaration' && isCredentialTypeClass(node)) {
+				if (node.type === AST_NODE_TYPES.ClassDeclaration && isCredentialTypeClass(node)) {
 					const nameProperty = findClassProperty(node, 'name');
 					if (nameProperty) {
 						const nameValue = getStringLiteralValue(nameProperty.value);
@@ -141,27 +179,86 @@ export function validateIconPath(
 ): {
 	isValid: boolean;
 	isFile: boolean;
-	isSvg: boolean;
 	exists: boolean;
 } {
 	const isFile = iconPath.startsWith('file:');
 	const relativePath = iconPath.replace(/^file:/, '');
-	const isSvg = relativePath.endsWith('.svg');
-	const fullPath = safeJoinPath(baseDir, relativePath);
-	const exists = existsSync(fullPath);
+	// Should not use safeJoinPath here because iconPath can be outside of the node class folder
+	const fullPath = path.join(baseDir, relativePath);
+	const exists = fileExistsWithCaseSync(fullPath);
 
 	return {
-		isValid: isFile && isSvg && exists,
+		isValid: isFile && exists,
 		isFile,
-		isSvg,
 		exists,
 	};
 }
 
 export function readPackageJsonNodes(packageJsonPath: string): string[] {
 	const n8nConfig = readPackageJsonN8n(packageJsonPath);
-	const nodePaths = n8nConfig.nodes || [];
+	const nodePaths = n8nConfig.nodes ?? [];
 	return resolveN8nFilePaths(packageJsonPath, nodePaths);
+}
+
+function findFilesRecursively(dir: string, matches: (fileName: string) => boolean): string[] {
+	const results: string[] = [];
+
+	let entries;
+	try {
+		entries = readdirSync(dir, { withFileTypes: true });
+	} catch {
+		return results;
+	}
+
+	for (const entry of entries) {
+		const fullPath = path.join(dir, entry.name);
+		if (entry.isDirectory()) {
+			results.push(...findFilesRecursively(fullPath, matches));
+		} else if (entry.isFile() && matches(entry.name)) {
+			results.push(fullPath);
+		}
+	}
+
+	return results;
+}
+
+/**
+ * Finds all `*.node.ts` source files in the package's `nodes/` directory,
+ * returning their absolute paths. Returns an empty array if there is no
+ * `nodes/` directory.
+ */
+export function findNodeSourceFilesOnDisk(packageJsonPath: string): string[] {
+	const packageDir = dirname(packageJsonPath);
+	const nodesDir = safeJoinPath(packageDir, 'nodes');
+
+	if (!existsSync(nodesDir)) {
+		return [];
+	}
+
+	return findFilesRecursively(nodesDir, (fileName) => fileName.endsWith('.node.ts'));
+}
+
+/**
+ * Recursively finds files matching `matches` within the given subdirectories of
+ * the package (relative to its `package.json`). Missing subdirectories are
+ * skipped. Returns absolute paths.
+ */
+export function findFilesInPackageDirs(
+	packageJsonPath: string,
+	dirs: string[],
+	matches: (fileName: string) => boolean,
+): string[] {
+	const packageDir = dirname(packageJsonPath);
+	const results: string[] = [];
+
+	for (const dir of dirs) {
+		const fullPath = safeJoinPath(packageDir, dir);
+		if (existsSync(fullPath)) {
+			results.push(...findFilesRecursively(fullPath, matches));
+		}
+	}
+
+	return results;
 }
 
 export function areAllCredentialUsagesTestedByNodes(
@@ -202,11 +299,11 @@ function checkCredentialUsageInFile(
 
 		simpleTraverse(ast, {
 			enter(node: TSESTree.Node) {
-				if (node.type === 'ClassDeclaration' && isNodeTypeClass(node)) {
+				if (node.type === AST_NODE_TYPES.ClassDeclaration && isNodeTypeClass(node)) {
 					const descriptionProperty = findClassProperty(node, 'description');
 					if (
 						!descriptionProperty?.value ||
-						descriptionProperty.value.type !== 'ObjectExpression'
+						descriptionProperty.value.type !== AST_NODE_TYPES.ObjectExpression
 					) {
 						return;
 					}
@@ -235,5 +332,54 @@ function checkCredentialUsageInFile(
 		return { hasUsage, allTestedBy };
 	} catch {
 		return { hasUsage: false, allTestedBy: true };
+	}
+}
+
+function fileExistsWithCaseSync(filePath: string): boolean {
+	try {
+		const dir = path.dirname(filePath);
+		const file = path.basename(filePath);
+		const files = new Set(readdirSync(dir));
+
+		return files.has(file);
+	} catch {
+		return false;
+	}
+}
+
+const ICON_EXTENSIONS = ['.svg', '.png'];
+
+export function findSimilarIconFiles(targetPath: string, baseDir: string): string[] {
+	try {
+		const targetFileName = path.basename(targetPath, path.extname(targetPath));
+		const targetDir = path.dirname(targetPath);
+		// Should not use safeJoinPath here because iconPath can be outside of the node class folder
+		const searchDir = path.join(baseDir, targetDir);
+
+		if (!existsSync(searchDir)) {
+			return [];
+		}
+
+		const files = readdirSync(searchDir).filter((file) =>
+			ICON_EXTENSIONS.includes(path.extname(file).toLowerCase()),
+		);
+
+		// Map icon base names to their actual filenames so suggestions keep their extension.
+		const baseNameToFiles = new Map<string, string[]>();
+		for (const file of files) {
+			const baseName = path.basename(file, path.extname(file));
+			const existing = baseNameToFiles.get(baseName) ?? [];
+			existing.push(file);
+			baseNameToFiles.set(baseName, existing);
+		}
+
+		const candidateNames = new Set(baseNameToFiles.keys());
+		const similarNames = findSimilarStrings(targetFileName, candidateNames);
+
+		return similarNames.flatMap((name) =>
+			(baseNameToFiles.get(name) ?? []).map((file) => path.join(targetDir, file)),
+		);
+	} catch {
+		return [];
 	}
 }

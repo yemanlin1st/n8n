@@ -9,9 +9,10 @@ import {
 } from 'n8n-workflow';
 
 import { DataTableColumn } from './data-table-column.entity';
-import { DataTableRowsRepository } from './data-table-rows.repository';
+import { DataTableDDLService } from './data-table-ddl.service';
 import { DataTable } from './data-table.entity';
 import { DataTableColumnNameConflictError } from './errors/data-table-column-name-conflict.error';
+import { DataTableColumnNotFoundError } from './errors/data-table-column-not-found.error';
 import { DataTableSystemColumnNameConflictError } from './errors/data-table-system-column-name-conflict.error';
 import { DataTableValidationError } from './errors/data-table-validation.error';
 
@@ -19,57 +20,92 @@ import { DataTableValidationError } from './errors/data-table-validation.error';
 export class DataTableColumnRepository extends Repository<DataTableColumn> {
 	constructor(
 		dataSource: DataSource,
-		private dataTableRowsRepository: DataTableRowsRepository,
+		private ddlService: DataTableDDLService,
 	) {
 		super(DataTableColumn, dataSource.manager);
 	}
 
-	async getColumns(dataTableId: string, trx?: EntityManager) {
-		return await withTransaction(
-			this.manager,
-			trx,
-			async (em) => {
-				const columns = await em
-					.createQueryBuilder(DataTableColumn, 'dsc')
-					.where('dsc.dataTableId = :dataTableId', { dataTableId })
-					.getMany();
+	/**
+	 * Validates that a column name is not reserved as a system column
+	 */
+	private validateNotSystemColumn(columnName: string): void {
+		const lowerName = columnName.toLowerCase();
+		if (DATA_TABLE_SYSTEM_COLUMNS.some((sc) => sc.toLowerCase() === lowerName)) {
+			throw new DataTableSystemColumnNameConflictError(columnName);
+		}
+		if (lowerName === DATA_TABLE_SYSTEM_TESTING_COLUMN.toLowerCase()) {
+			throw new DataTableSystemColumnNameConflictError(columnName, 'testing');
+		}
+	}
 
-				// Ensure columns are always returned in the correct order by index,
-				// since the database does not guarantee ordering and TypeORM does not preserve
-				// join order in @OneToMany relations.
-				columns.sort((a, b) => a.index - b.index);
-				return columns;
-			},
-			false,
-		);
+	/**
+	 * Validates that a column name is unique within a data table
+	 */
+	private async validateUniqueColumnName(
+		columnName: string,
+		dataTableId: string,
+		em: EntityManager,
+	): Promise<void> {
+		const existingColumnMatch = await em.existsBy(DataTableColumn, {
+			name: columnName,
+			dataTableId,
+		});
+
+		if (existingColumnMatch) {
+			const dataTable = await em.findOneBy(DataTable, { id: dataTableId });
+			if (!dataTable) {
+				throw new UnexpectedError('Data table not found');
+			}
+			throw new DataTableColumnNameConflictError(columnName, dataTable.name);
+		}
+	}
+
+	async getColumns(dataTableId: string, trx?: EntityManager) {
+		const em = trx ?? this.manager;
+		const columns = await em
+			.createQueryBuilder(DataTableColumn, 'dsc')
+			.where('dsc.dataTableId = :dataTableId', { dataTableId })
+			.getMany();
+
+		// Ensure columns are always returned in the correct order by index,
+		// since the database does not guarantee ordering and TypeORM does not preserve
+		// join order in @OneToMany relations.
+		columns.sort((a, b) => a.index - b.index);
+		return columns;
+	}
+
+	async getColumnByIdOrFail(dataTableId: string, columnId: string) {
+		const column = await this.findOneBy({ id: columnId, dataTableId });
+		if (!column) {
+			throw new DataTableColumnNotFoundError(dataTableId, columnId);
+		}
+		return column;
+	}
+
+	/**
+	 * Insertion index must be in [0, currentColumnCount] (append == currentColumnCount).
+	 * Values above that would create empty columns in between.
+	 */
+	private normalizeAddColumnIndex(index: number | undefined, currentColumnCount: number): number {
+		if (index === undefined || index > currentColumnCount) {
+			return currentColumnCount;
+		}
+		if (index < 0) {
+			throw new DataTableValidationError('tried to add column at a negative index');
+		}
+		return index;
 	}
 
 	async addColumn(dataTableId: string, schema: DataTableCreateColumnSchema, trx?: EntityManager) {
 		return await withTransaction(this.manager, trx, async (em) => {
-			if (DATA_TABLE_SYSTEM_COLUMNS.includes(schema.name)) {
-				throw new DataTableSystemColumnNameConflictError(schema.name);
-			}
-			if (schema.name === DATA_TABLE_SYSTEM_TESTING_COLUMN) {
-				throw new DataTableSystemColumnNameConflictError(schema.name, 'testing');
-			}
+			this.validateNotSystemColumn(schema.name);
+			await this.validateUniqueColumnName(schema.name, dataTableId, em);
 
-			const existingColumnMatch = await em.existsBy(DataTableColumn, {
-				name: schema.name,
-				dataTableId,
-			});
+			const columns = await this.getColumns(dataTableId, em);
+			const columnCount = columns.length;
+			schema.index = this.normalizeAddColumnIndex(schema.index, columnCount);
 
-			if (existingColumnMatch) {
-				const dataTable = await em.findOneBy(DataTable, { id: dataTableId });
-				if (!dataTable) {
-					throw new UnexpectedError('Data table not found');
-				}
-				throw new DataTableColumnNameConflictError(schema.name, dataTable.name);
-			}
-
-			if (schema.index === undefined) {
-				const columns = await this.getColumns(dataTableId, em);
-				schema.index = columns.length;
-			} else {
+			if (schema.index < columnCount) {
 				await this.shiftColumns(dataTableId, schema.index, 1, em);
 			}
 
@@ -78,15 +114,9 @@ export class DataTableColumnRepository extends Repository<DataTableColumn> {
 				dataTableId,
 			});
 
-			// @ts-ignore Workaround for intermittent typecheck issue with _QueryDeepPartialEntity
 			await em.insert(DataTableColumn, column);
 
-			await this.dataTableRowsRepository.addColumn(
-				dataTableId,
-				column,
-				em.connection.options.type,
-				em,
-			);
+			await this.ddlService.addColumn(dataTableId, column, em.connection.options.type, em);
 
 			return column;
 		});
@@ -96,7 +126,7 @@ export class DataTableColumnRepository extends Repository<DataTableColumn> {
 		await withTransaction(this.manager, trx, async (em) => {
 			await em.remove(DataTableColumn, column);
 
-			await this.dataTableRowsRepository.dropColumnFromTable(
+			await this.ddlService.dropColumnFromTable(
 				dataTableId,
 				column.name,
 				em.connection.options.type,
@@ -128,6 +158,32 @@ export class DataTableColumnRepository extends Repository<DataTableColumn> {
 			await this.shiftColumns(dataTableId, column.index, -1, em);
 			await this.shiftColumns(dataTableId, targetIndex, 1, em);
 			await em.update(DataTableColumn, { id: column.id }, { index: targetIndex });
+		});
+	}
+
+	async renameColumn(
+		dataTableId: string,
+		column: DataTableColumn,
+		newName: string,
+		trx?: EntityManager,
+	) {
+		return await withTransaction(this.manager, trx, async (em) => {
+			this.validateNotSystemColumn(newName);
+			await this.validateUniqueColumnName(newName, dataTableId, em);
+
+			const oldName = column.name;
+
+			await em.update(DataTableColumn, { id: column.id }, { name: newName });
+
+			await this.ddlService.renameColumn(
+				dataTableId,
+				oldName,
+				newName,
+				em.connection.options.type,
+				em,
+			);
+
+			return { ...column, name: newName };
 		});
 	}
 

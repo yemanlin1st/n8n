@@ -1,11 +1,14 @@
 import { mockInstance } from '@n8n/backend-test-utils';
 import { GlobalConfig } from '@n8n/config';
+import type { Mock } from 'vitest';
+
+import { Telemetry } from '@/telemetry';
 
 import { DataTableSizeValidator } from '../data-table-size-validator.service';
 
 describe('DataTableSizeValidator', () => {
 	let validator: DataTableSizeValidator;
-	let fetchSizeFn: jest.Mock;
+	let fetchSizeFn: Mock;
 	const globalConfig = mockInstance(GlobalConfig, {
 		dataTable: {
 			sizeCheckCacheDuration: 1000,
@@ -13,9 +16,11 @@ describe('DataTableSizeValidator', () => {
 			maxSize: 100 * 1024 * 1024,
 		},
 	});
+	const telemetry = mockInstance(Telemetry);
 	beforeEach(() => {
-		validator = new DataTableSizeValidator(globalConfig);
-		fetchSizeFn = jest.fn();
+		validator = new DataTableSizeValidator(globalConfig, telemetry);
+		fetchSizeFn = vi.fn();
+		vi.clearAllMocks();
 	});
 
 	describe('basic functionality', () => {

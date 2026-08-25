@@ -1,3 +1,8 @@
+vi.mock('../npm-utils', async () => ({
+	...(await vi.importActual<typeof import('../npm-utils')>('../npm-utils')),
+	executeNpmCommand: vi.fn(),
+}));
+
 import { mockInstance } from '@n8n/backend-test-utils';
 import path from 'path';
 
@@ -5,6 +10,7 @@ import { LoadNodesAndCredentials } from '@/load-nodes-and-credentials';
 import { CommunityPackagesService } from '@/modules/community-packages/community-packages.service';
 import type { InstalledNodes } from '@/modules/community-packages/installed-nodes.entity';
 import type { InstalledPackages } from '@/modules/community-packages/installed-packages.entity';
+import { executeNpmCommand } from '@/modules/community-packages/npm-utils';
 
 import { COMMUNITY_PACKAGE_VERSION } from '../../../../test/integration/shared/constants';
 import { createOwner } from '../../../../test/integration/shared/db/users';
@@ -16,9 +22,8 @@ import {
 	mockPackageName,
 } from '../../../../test/integration/shared/utils';
 
-const communityPackagesService = mockInstance(CommunityPackagesService, {
-	hasMissingPackages: false,
-});
+const communityPackagesService = mockInstance(CommunityPackagesService);
+const mockedExecuteNpmCommand = vi.mocked(executeNpmCommand);
 mockInstance(LoadNodesAndCredentials);
 
 const testServer = setupTestServer({
@@ -46,7 +51,8 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
-	jest.resetAllMocks();
+	vi.resetAllMocks();
+	communityPackagesService.withLoadStatus.mockImplementation((packages) => packages);
 });
 
 describe('GET /community-packages', () => {
@@ -114,7 +120,7 @@ describe('GET /community-packages', () => {
 	test('should not check for updates if no packages installed', async () => {
 		await authAgent.get('/community-packages');
 
-		expect(communityPackagesService.executeNpmCommand).not.toHaveBeenCalled();
+		expect(mockedExecuteNpmCommand).not.toHaveBeenCalled();
 	});
 
 	test('should check for updates if packages installed', async () => {
@@ -122,16 +128,16 @@ describe('GET /community-packages', () => {
 
 		await authAgent.get('/community-packages').expect(200);
 
-		const args = ['npm outdated --json', { doNotHandleError: true }];
+		const args = [['outdated', '--json'], { doNotHandleError: true, cwd: expect.any(String) }];
 
-		expect(communityPackagesService.executeNpmCommand).toHaveBeenCalledWith(...args);
+		expect(mockedExecuteNpmCommand).toHaveBeenCalledWith(...args);
 	});
 
 	test('should report package updates if available', async () => {
 		const pkg = mockPackage();
 		communityPackagesService.getAllInstalledPackages.mockResolvedValue([pkg]);
 
-		communityPackagesService.executeNpmCommand.mockImplementation(() => {
+		mockedExecuteNpmCommand.mockImplementation(() => {
 			throw {
 				code: 1,
 				stdout: JSON.stringify({
@@ -171,8 +177,7 @@ describe('POST /community-packages', () => {
 
 	test('should reject if package is duplicate', async () => {
 		communityPackagesService.findInstalledPackage.mockResolvedValue(mockPackage());
-		communityPackagesService.isPackageInstalled.mockResolvedValue(true);
-		communityPackagesService.hasPackageLoaded.mockReturnValue(true);
+		communityPackagesService.isPackageLoaded.mockReturnValue(true);
 		communityPackagesService.parseNpmPackageName.mockReturnValue(parsedNpmPackageName);
 
 		const {
@@ -184,14 +189,14 @@ describe('POST /community-packages', () => {
 
 	test('should allow installing packages that could not be loaded', async () => {
 		communityPackagesService.findInstalledPackage.mockResolvedValue(mockPackage());
-		communityPackagesService.hasPackageLoaded.mockReturnValue(false);
+		communityPackagesService.isPackageLoaded.mockReturnValue(false);
 		communityPackagesService.checkNpmPackageStatus.mockResolvedValue({ status: 'OK' });
 		communityPackagesService.parseNpmPackageName.mockReturnValue(parsedNpmPackageName);
 		communityPackagesService.installPackage.mockResolvedValue(mockPackage());
 
 		await authAgent.post('/community-packages').send({ name: mockPackageName() }).expect(200);
 
-		expect(communityPackagesService.removePackageFromMissingList).toHaveBeenCalled();
+		expect(communityPackagesService.installPackage).toHaveBeenCalled();
 	});
 
 	test('should not install a banned package', async () => {

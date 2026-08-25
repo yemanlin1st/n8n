@@ -1,11 +1,15 @@
+import { isValidTimeZone } from '@n8n/api-types';
 import { GlobalConfig } from '@n8n/config';
-import { sql } from '@n8n/db';
+import type { User } from '@n8n/db';
+import { parseListQuerySortBy, sql, SharedWorkflowRepository } from '@n8n/db';
 import { Container, Service } from '@n8n/di';
 import type { SelectQueryBuilder } from '@n8n/typeorm';
 import { DataSource, LessThanOrEqual, Repository } from '@n8n/typeorm';
 import { DateTime } from 'luxon';
+import { UnexpectedError } from 'n8n-workflow';
 import { z } from 'zod';
 
+import { getDateRangesCommonTableExpressionQuery } from './insights-by-period-query.helper';
 import { InsightsByPeriod } from '../entities/insights-by-period';
 import type { PeriodUnit, TypeUnit } from '../entities/insights-shared';
 import { PeriodUnitToNumber, TypeToNumber } from '../entities/insights-shared';
@@ -71,11 +75,24 @@ const aggregatedInsightsByTimeParser = z
 	})
 	.array();
 
+/**
+ * Identifies a caller whose insights must be limited to the workflows they can
+ * read.
+ */
+export type InsightsAccessFilter = {
+	user: User;
+	projectRoles: string[];
+	workflowRoles: string[];
+};
+
 @Service()
 export class InsightsByPeriodRepository extends Repository<InsightsByPeriod> {
 	private isRunningCompaction = false;
 
-	constructor(dataSource: DataSource) {
+	constructor(
+		dataSource: DataSource,
+		private readonly sharedWorkflowRepository: SharedWorkflowRepository,
+	) {
 		super(InsightsByPeriod, dataSource.manager);
 	}
 
@@ -83,35 +100,95 @@ export class InsightsByPeriodRepository extends Repository<InsightsByPeriod> {
 		return this.manager.connection.driver.escape(fieldName);
 	}
 
+	/**
+	 * Limits a query to insights for workflows the caller can read, by
+	 * correlating against their workflow shares.
+	 */
+	private applyAccessFilter(
+		qb: SelectQueryBuilder<InsightsByPeriod>,
+		accessFilter: InsightsAccessFilter,
+	) {
+		// Ensure the metadata relation is joined, so we can correlate against workflowId
+		if (!qb.expressionMap.joinAttributes.some((join) => join.alias.name === 'metadata')) {
+			throw new UnexpectedError('The metadata relation must be joined before the access filter');
+		}
+
+		const subquery = this.sharedWorkflowRepository.buildSharedWorkflowIdsSubquery(
+			accessFilter.user,
+			{
+				projectRoles: accessFilter.projectRoles,
+				workflowRoles: accessFilter.workflowRoles,
+			},
+		);
+		subquery.andWhere('"sw"."workflowId" = metadata."workflowId"');
+		qb.andWhere(`EXISTS (${subquery.getQuery()})`).setParameters(subquery.getParameters());
+	}
+
 	private getPeriodFilterExpr(maxAgeInDays = 0) {
 		// Database-specific period start expression to filter out data to compact by days matching the periodUnit
 		let periodStartExpr = `date('now', '-${maxAgeInDays} days')`;
 		if (dbType === 'postgresdb') {
 			periodStartExpr = `CURRENT_DATE - INTERVAL '${maxAgeInDays} day'`;
-		} else if (dbType === 'mysqldb' || dbType === 'mariadb') {
-			periodStartExpr = `DATE_SUB(CURRENT_DATE, INTERVAL ${maxAgeInDays} DAY)`;
 		}
 
 		return periodStartExpr;
 	}
 
-	private getPeriodStartExpr(periodUnitToCompactInto: PeriodUnit) {
+	/**
+	 * Builds the SQL expression that truncates `periodStart` to the start of its period bucket.
+	 *
+	 * @param callerTimeZone Caller timezone to bucket in. Omit for internal compaction, which must
+	 * stay timezone-agnostic (UTC) since its boundaries define the stored/deduplicated period keys.
+	 * When set, day/week boundaries follow the caller's local wall-clock (LIGO-808), so a
+	 * positive-offset caller no longer gets an extra prior-day chart bar. `name` is the IANA zone;
+	 * `offsetMinutes` is that zone's UTC offset at the range start (e.g. 120 for Europe/Berlin in
+	 * summer), used only for the SQLite fallback.
+	 */
+	private getPeriodStartExpr(
+		periodUnitToCompactInto: PeriodUnit,
+		callerTimeZone?: { name: string; offsetMinutes: number },
+	) {
 		// Database-specific period start expression to truncate timestamp to the periodUnit
 		// SQLite by default
 		let periodStartExpr =
 			periodUnitToCompactInto === 'week'
 				? "strftime('%Y-%m-%d 00:00:00.000', date(periodStart, '-6 days', 'weekday 1'))"
 				: `strftime('%Y-%m-%d ${periodUnitToCompactInto === 'hour' ? '%H' : '00'}:00:00.000', periodStart)`;
-		if (dbType === 'mysqldb' || dbType === 'mariadb') {
-			periodStartExpr =
-				periodUnitToCompactInto === 'week'
-					? "DATE_FORMAT(DATE_SUB(periodStart, INTERVAL WEEKDAY(periodStart) DAY), '%Y-%m-%d 00:00:00')"
-					: `DATE_FORMAT(periodStart, '%Y-%m-%d ${periodUnitToCompactInto === 'hour' ? '%H' : '00'}:00:00')`;
-		} else if (dbType === 'postgresdb') {
+		if (dbType === 'postgresdb') {
 			periodStartExpr = `DATE_TRUNC('${periodUnitToCompactInto}', ${this.escapeField('periodStart')})`;
 		}
 
-		return periodStartExpr;
+		if (!callerTimeZone) {
+			return periodStartExpr;
+		}
+
+		// Truncating in UTC splits a caller-local day/week across two UTC buckets for non-UTC
+		// callers (e.g. an extra prior-day chart bar for positive offsets, LIGO-808).
+		if (dbType === 'postgresdb') {
+			// Postgres ships the IANA timezone database, so it can truncate directly in the caller's
+			// zone. The offset is resolved per row, so buckets stay correct even when the range spans
+			// a DST transition. `name` is a validated IANA zone (see below), so it cannot break out of
+			// the string literal; re-check at the boundary as defence in depth.
+			if (isValidTimeZone(callerTimeZone.name)) {
+				const periodField = this.escapeField('periodStart');
+				const zone = callerTimeZone.name;
+				return `DATE_TRUNC('${periodUnitToCompactInto}', ${periodField} AT TIME ZONE '${zone}') AT TIME ZONE '${zone}'`;
+			}
+			return periodStartExpr;
+		}
+
+		// SQLite has no IANA timezone database, so approximate with a single offset anchored on the
+		// range start: shift into local wall-clock time, truncate, then shift the boundary back to
+		// UTC. Exact for the common case, but can misplace rows in a ~1h window at a bucket edge when
+		// a range crosses a DST transition (the offset that applied at the range start no longer
+		// holds on the far side). Postgres above is exact; this is the documented SQLite limitation.
+		const offsetMinutes = callerTimeZone.offsetMinutes;
+		const localTruncatedExpr =
+			periodUnitToCompactInto === 'week'
+				? `date(periodStart, '${offsetMinutes} minutes', '-6 days', 'weekday 1')`
+				: `strftime('%Y-%m-%d ${periodUnitToCompactInto === 'hour' ? '%H' : '00'}:00:00', periodStart, '${offsetMinutes} minutes')`;
+
+		return `strftime('%Y-%m-%d %H:%M:%f', datetime(${localTruncatedExpr}, '${-offsetMinutes} minutes'))`;
 	}
 
 	getPeriodInsightsBatchQuery({
@@ -140,7 +217,7 @@ export class InsightsByPeriodRepository extends Repository<InsightsByPeriod> {
 		}>;
 	}
 
-	getAggregationQuery(periodUnit: PeriodUnit) {
+	private getAggregationQuery(periodUnit: PeriodUnit) {
 		// Get the start period expression depending on the period unit and database type
 		const periodStartExpr = this.getPeriodStartExpr(periodUnit);
 
@@ -222,16 +299,10 @@ export class InsightsByPeriodRepository extends Repository<InsightsByPeriod> {
 			`;
 
 			// Database-specific duplicate key logic
-			let deduplicateQuery: string;
-			if (dbType === 'mysqldb' || dbType === 'mariadb') {
-				deduplicateQuery = sql`
-				ON DUPLICATE KEY UPDATE value = value + VALUES(value)`;
-			} else {
-				deduplicateQuery = sql`
+			const deduplicateQuery = sql`
 				ON CONFLICT(${targetColumnNamesStr})
 				DO UPDATE SET value = ${this.metadata.tableName}.value + excluded.value
 				RETURNING *`;
-			}
 
 			const upsertEvents = sql`
 				${insertQueryBase}
@@ -268,48 +339,33 @@ export class InsightsByPeriodRepository extends Repository<InsightsByPeriod> {
 		}
 	}
 
-	private getAgeLimitQuery(maxAgeInDays: number) {
-		if (maxAgeInDays === 0) {
-			return dbType === 'sqlite' ? "datetime('now')" : 'NOW()';
-		}
-
-		return dbType === 'sqlite'
-			? `datetime('now', '-${maxAgeInDays} days')`
-			: dbType === 'postgresdb'
-				? `NOW() - INTERVAL '${maxAgeInDays} days'`
-				: `DATE_SUB(NOW(), INTERVAL ${maxAgeInDays} DAY)`;
-	}
-
 	async getPreviousAndCurrentPeriodTypeAggregates({
 		startDate,
 		endDate,
 		projectId,
-	}: { projectId?: string; startDate: Date; endDate: Date }): Promise<
+		timeZone,
+		accessFilter,
+	}: {
+		projectId?: string;
+		startDate: Date;
+		endDate: Date;
+		accessFilter?: InsightsAccessFilter;
+		timeZone?: string;
+	}): Promise<
 		Array<{
 			period: 'previous' | 'current';
 			type: 0 | 1 | 2 | 3;
 			total_value: string | number;
 		}>
 	> {
-		const { daysFromStartDateToToday, daysFromEndDateToToday, dateRangeInDays } =
-			this.getDateRangesDaysLimits({
-				startDate,
-				endDate,
-			});
-
-		const cte = sql`
-			SELECT
-				${this.getAgeLimitQuery(daysFromStartDateToToday)} AS current_start,
-				${this.getAgeLimitQuery(daysFromEndDateToToday)} AS current_end,
-				${this.getAgeLimitQuery(daysFromStartDateToToday + dateRangeInDays)}  AS previous_start
-		`;
+		const cte = getDateRangesCommonTableExpressionQuery({ dbType, startDate, endDate, timeZone });
 
 		const rawRowsQuery = this.createQueryBuilder('insights')
 			.addCommonTableExpression(cte, 'date_ranges')
 			.select(
 				sql`
 						CASE
-							WHEN insights.periodStart >= date_ranges.current_start AND insights.periodStart <= date_ranges.current_end
+							WHEN insights.periodStart >= date_ranges.start_date AND insights.periodStart < date_ranges.end_date
 							THEN 'current'
 							ELSE 'previous'
 						END
@@ -320,16 +376,23 @@ export class InsightsByPeriodRepository extends Repository<InsightsByPeriod> {
 			.addSelect('SUM(value)', 'total_value')
 			// Use a cross join with the CTE
 			.innerJoin('date_ranges', 'date_ranges', '1=1')
-			.where('insights.periodStart >= date_ranges.previous_start')
-			.andWhere('insights.periodStart <= date_ranges.current_end')
+			.where('insights.periodStart >= date_ranges.prev_start_date')
+			.andWhere('insights.periodStart < date_ranges.end_date')
 			// Group by both period and type
 			.groupBy('period')
 			.addGroupBy('insights.type');
 
+		// If we're filtering by projectId or accessFilter, we need a metadata join to access projectId and workflowId.
+		if (projectId || accessFilter) {
+			rawRowsQuery.innerJoin('insights.metadata', 'metadata');
+		}
+
 		if (projectId) {
-			rawRowsQuery
-				.innerJoin('insights.metadata', 'metadata')
-				.andWhere('metadata.projectId = :projectId', { projectId });
+			rawRowsQuery.andWhere('metadata.projectId = :projectId', { projectId });
+		}
+
+		if (accessFilter) {
+			this.applyAccessFilter(rawRowsQuery, accessFilter);
 		}
 
 		const rawRows = await rawRowsQuery.getRawMany();
@@ -337,9 +400,17 @@ export class InsightsByPeriodRepository extends Repository<InsightsByPeriod> {
 		return summaryParser.parse(rawRows);
 	}
 
-	private parseSortingParams(sortBy: string): [string, 'ASC' | 'DESC'] {
-		const [column, order] = sortBy.split(':');
-		return [column, order.toUpperCase() as 'ASC' | 'DESC'];
+	private async countInsightsByWorkflowGroups(
+		rawRowsQuery: SelectQueryBuilder<InsightsByPeriod>,
+	): Promise<number> {
+		const resultRow = await this.manager
+			.createQueryBuilder()
+			.select('COUNT(*)', 'count')
+			.from(`(${rawRowsQuery.getQuery()})`, 'workflow_groups')
+			.setParameters(rawRowsQuery.getParameters())
+			.getRawOne<{ count: string | number }>();
+
+		return Number(resultRow?.count ?? 0);
 	}
 
 	async getInsightsByWorkflow({
@@ -349,6 +420,8 @@ export class InsightsByPeriodRepository extends Repository<InsightsByPeriod> {
 		take = 20,
 		sortBy = 'total:desc',
 		projectId,
+		timeZone,
+		accessFilter,
 	}: {
 		skip?: number;
 		take?: number;
@@ -356,20 +429,13 @@ export class InsightsByPeriodRepository extends Repository<InsightsByPeriod> {
 		projectId?: string;
 		startDate: Date;
 		endDate: Date;
+		timeZone?: string;
+		accessFilter?: InsightsAccessFilter;
 	}) {
-		const [sortField, sortOrder] = this.parseSortingParams(sortBy);
+		const { column: sortField, direction: sortOrder } = parseListQuerySortBy(sortBy);
 		const sumOfExecutions = sql`SUM(CASE WHEN insights.type IN (${TypeToNumber.success.toString()}, ${TypeToNumber.failure.toString()}) THEN value ELSE 0 END)`;
 
-		const { daysFromStartDateToToday, daysFromEndDateToToday } = this.getDateRangesDaysLimits({
-			startDate,
-			endDate,
-		});
-
-		const cte = sql`
-			SELECT
-				${this.getAgeLimitQuery(daysFromStartDateToToday)} AS start_date,
-				${this.getAgeLimitQuery(daysFromEndDateToToday)} AS end_date
-		`;
+		const cte = getDateRangesCommonTableExpressionQuery({ dbType, startDate, endDate, timeZone });
 
 		const rawRowsQuery = this.createQueryBuilder('insights')
 			.addCommonTableExpression(cte, 'date_ranges')
@@ -396,19 +462,30 @@ export class InsightsByPeriodRepository extends Repository<InsightsByPeriod> {
 			// Use a cross join with the CTE
 			.innerJoin('date_ranges', 'date_ranges', '1=1')
 			.where('insights.periodStart >= date_ranges.start_date')
-			.andWhere('insights.periodStart <= date_ranges.end_date')
+			.andWhere('insights.periodStart < date_ranges.end_date')
 			.groupBy('metadata.workflowId')
 			.addGroupBy('metadata.workflowName')
 			.addGroupBy('metadata.projectId')
-			.addGroupBy('metadata.projectName')
-			.orderBy(this.escapeField(sortField), sortOrder);
+			.addGroupBy('metadata.projectName');
 
 		if (projectId) {
 			rawRowsQuery.andWhere('metadata.projectId = :projectId', { projectId });
 		}
 
-		const count = (await rawRowsQuery.getRawMany()).length;
-		const rawRows = await rawRowsQuery.offset(skip).limit(take).getRawMany();
+		if (accessFilter) {
+			this.applyAccessFilter(rawRowsQuery, accessFilter);
+		}
+
+		const paginatedQuery = rawRowsQuery
+			.clone()
+			.orderBy(this.escapeField(sortField), sortOrder)
+			.offset(skip)
+			.limit(take);
+
+		const [count, rawRows] = await Promise.all([
+			this.countInsightsByWorkflowGroups(rawRowsQuery),
+			paginatedQuery.getRawMany(),
+		]);
 
 		return { count, rows: aggregatedInsightsByWorkflowParser.parse(rawRows) };
 	}
@@ -419,67 +496,56 @@ export class InsightsByPeriodRepository extends Repository<InsightsByPeriod> {
 		projectId,
 		startDate,
 		endDate,
+		timeZone,
+		accessFilter,
 	}: {
 		periodUnit: PeriodUnit;
 		insightTypes: TypeUnit[];
 		projectId?: string;
 		startDate: Date;
 		endDate: Date;
+		timeZone?: string;
+		accessFilter?: InsightsAccessFilter;
 	}) {
-		const { daysFromStartDateToToday, daysFromEndDateToToday } = this.getDateRangesDaysLimits({
-			startDate,
-			endDate,
-		});
-
-		const cte = sql`
-			SELECT
-				${this.getAgeLimitQuery(daysFromStartDateToToday)} AS start_date,
-				${this.getAgeLimitQuery(daysFromEndDateToToday)} AS end_date
-		`;
+		const cte = getDateRangesCommonTableExpressionQuery({ dbType, startDate, endDate, timeZone });
 
 		const typesAggregation = insightTypes.map((type) => {
 			return `SUM(CASE WHEN insights.type = ${TypeToNumber[type]} THEN value ELSE 0 END) AS "${displayTypeName[TypeToNumber[type]]}"`;
 		});
 
+		// offsetMinutes is anchored on startDate so historical ranges bucket using the offset that
+		// applied then, rather than today's offset. It only feeds the SQLite fallback; Postgres
+		// resolves the offset per row from the IANA zone name and so also handles DST transitions.
+		const callerTimeZone = timeZone
+			? { name: timeZone, offsetMinutes: DateTime.fromJSDate(startDate).setZone(timeZone).offset }
+			: undefined;
+		const periodStartExpr = this.getPeriodStartExpr(periodUnit, callerTimeZone);
+
 		const rawRowsQuery = this.createQueryBuilder('insights')
 			.addCommonTableExpression(cte, 'date_ranges')
-			.select([`${this.getPeriodStartExpr(periodUnit)} as "periodStart"`, ...typesAggregation])
+			.select([`${periodStartExpr} as "periodStart"`, ...typesAggregation])
 			.innerJoin('date_ranges', 'date_ranges', '1=1')
 			.where(`${this.escapeField('periodStart')} >= date_ranges.start_date`)
-			.andWhere(`${this.escapeField('periodStart')} <= date_ranges.end_date`)
-			.groupBy(this.getPeriodStartExpr(periodUnit))
-			.orderBy(this.getPeriodStartExpr(periodUnit), 'ASC');
+			.andWhere(`${this.escapeField('periodStart')} < date_ranges.end_date`)
+			.groupBy(periodStartExpr)
+			.orderBy(periodStartExpr, 'ASC');
+
+		// If we're filtering by projectId or accessFilter, we need a metadata join to access projectId and workflowId.
+		if (projectId || accessFilter) {
+			rawRowsQuery.innerJoin('insights.metadata', 'metadata');
+		}
 
 		if (projectId) {
-			rawRowsQuery
-				.innerJoin('insights.metadata', 'metadata')
-				.andWhere('metadata.projectId = :projectId', { projectId });
+			rawRowsQuery.andWhere('metadata.projectId = :projectId', { projectId });
+		}
+
+		if (accessFilter) {
+			this.applyAccessFilter(rawRowsQuery, accessFilter);
 		}
 
 		const rawRows = await rawRowsQuery.getRawMany();
 
 		return aggregatedInsightsByTimeParser.parse(rawRows);
-	}
-
-	private getDateRangesDaysLimits({ startDate, endDate }: { startDate: Date; endDate: Date }) {
-		const today = DateTime.now().startOf('day');
-		const startDateStartOfDay = DateTime.fromJSDate(startDate).startOf('day');
-		const endDateStartOfDay = DateTime.fromJSDate(endDate).startOf('day');
-
-		let daysFromStartDateToToday = today.diff(startDateStartOfDay, 'days').days;
-		// ensure that at least one day is covered
-		if (daysFromStartDateToToday < 1) {
-			daysFromStartDateToToday = 1;
-		}
-		const daysFromEndDateToToday = today.diff(endDateStartOfDay, 'days').days;
-
-		const dateRangeInDays = daysFromStartDateToToday - daysFromEndDateToToday;
-
-		return {
-			daysFromStartDateToToday,
-			daysFromEndDateToToday,
-			dateRangeInDays,
-		};
 	}
 
 	async pruneOldData(maxAgeInDays: number): Promise<{ affected: number | null | undefined }> {
@@ -489,5 +555,12 @@ export class InsightsByPeriodRepository extends Repository<InsightsByPeriod> {
 		});
 
 		return { affected: result.affected };
+	}
+
+	async getEarliestDataDate(): Promise<Date | null> {
+		const result = await this.createQueryBuilder('ibp')
+			.select('MIN(ibp.periodStart)', 'minDate')
+			.getRawOne<{ minDate: Date | string | null }>();
+		return result?.minDate ? new Date(result.minDate) : null;
 	}
 }

@@ -3,9 +3,12 @@ import {
 	AddDataTableColumnDto,
 	CreateDataTableDto,
 	DeleteDataTableRowsDto,
+	DownloadDataTableCsvQueryDto,
+	ImportCsvToDataTableDto,
 	ListDataTableContentQueryDto,
 	ListDataTableQueryDto,
 	MoveDataTableColumnDto,
+	RenameDataTableColumnDto,
 	UpdateDataTableDto,
 	UpdateDataTableRowDto,
 	UpsertDataTableRowDto,
@@ -15,6 +18,7 @@ import {
 	Body,
 	Delete,
 	Get,
+	Middleware,
 	Param,
 	Patch,
 	Post,
@@ -22,16 +26,22 @@ import {
 	Query,
 	RestController,
 } from '@n8n/decorators';
+import { NextFunction, Response } from 'express';
 import { DataTableRowReturn } from 'n8n-workflow';
 
+import { ResponseError } from '@/errors/response-errors/abstract/response.error';
 import { BadRequestError } from '@/errors/response-errors/bad-request.error';
 import { ConflictError } from '@/errors/response-errors/conflict.error';
+import { ForbiddenError } from '@/errors/response-errors/forbidden.error';
 import { InternalServerError } from '@/errors/response-errors/internal-server.error';
 import { NotFoundError } from '@/errors/response-errors/not-found.error';
+import { InstanceWriteAccessService } from '@/services/instance-write-access.service';
+import { ProjectService } from '@/services/project.service.ee';
 
+import { assertRowReadAccessIfReturningRows } from './data-table-permissions';
 import { DataTableService } from './data-table.service';
 import { DataTableColumnNameConflictError } from './errors/data-table-column-name-conflict.error';
-import { DataTableColumnNotFoundError } from './errors/data-table-column-not-found.error';
+import { FileUploadError } from './errors/data-table-file-upload.error';
 import { DataTableNameConflictError } from './errors/data-table-name-conflict.error';
 import { DataTableNotFoundError } from './errors/data-table-not-found.error';
 import { DataTableSystemColumnNameConflictError } from './errors/data-table-system-column-name-conflict.error';
@@ -39,22 +49,78 @@ import { DataTableValidationError } from './errors/data-table-validation.error';
 
 @RestController('/projects/:projectId/data-tables')
 export class DataTableController {
-	constructor(private readonly dataTableService: DataTableService) {}
+	constructor(
+		private readonly dataTableService: DataTableService,
+		private readonly projectService: ProjectService,
+		private readonly instanceWriteAccess: InstanceWriteAccessService,
+	) {}
+
+	private handleDataTableColumnOperationError(e: unknown): never {
+		if (
+			e instanceof DataTableColumnNameConflictError ||
+			e instanceof DataTableSystemColumnNameConflictError ||
+			e instanceof DataTableNameConflictError
+		) {
+			throw new ConflictError(e.message);
+		}
+		if (e instanceof DataTableValidationError) {
+			throw new BadRequestError(e.message);
+		}
+		if (e instanceof ResponseError) {
+			throw e;
+		}
+		if (e instanceof Error) {
+			throw new InternalServerError(e.message, e);
+		}
+		throw e;
+	}
+
+	private checkInstanceWriteAccess(): void {
+		if (this.instanceWriteAccess.isReadOnly()) {
+			throw new ForbiddenError(
+				'Cannot modify data tables on a protected instance. This instance is in read-only mode.',
+			);
+		}
+	}
+
+	@Middleware()
+	async validateProjectExists(
+		req: AuthenticatedRequest<{ projectId: string }>,
+		res: Response,
+		next: NextFunction,
+	) {
+		try {
+			const { projectId } = req.params;
+			await this.projectService.getProject(projectId);
+			next();
+		} catch (e) {
+			res.status(404).send('Project not found');
+			return;
+		}
+	}
 
 	@Post('/')
-	@ProjectScope('dataStore:create')
+	@ProjectScope('dataTable:create')
 	async createDataTable(
 		req: AuthenticatedRequest<{ projectId: string }>,
 		_res: Response,
 		@Body dto: CreateDataTableDto,
 	) {
+		this.checkInstanceWriteAccess();
 		try {
 			return await this.dataTableService.createDataTable(req.params.projectId, dto);
 		} catch (e: unknown) {
 			if (!(e instanceof Error)) {
 				throw e;
-			} else if (e instanceof DataTableNameConflictError) {
+			} else if (
+				e instanceof DataTableNameConflictError ||
+				e instanceof DataTableSystemColumnNameConflictError
+			) {
 				throw new ConflictError(e.message);
+			} else if (e instanceof DataTableValidationError) {
+				throw new BadRequestError(e.message);
+			} else if (e instanceof FileUploadError) {
+				throw new BadRequestError(e.message);
 			} else {
 				throw new InternalServerError(e.message, e);
 			}
@@ -62,7 +128,7 @@ export class DataTableController {
 	}
 
 	@Get('/')
-	@ProjectScope('dataStore:listProject')
+	@ProjectScope('dataTable:listProject')
 	async listProjectDataTables(
 		req: AuthenticatedRequest<{ projectId: string }>,
 		_res: Response,
@@ -76,13 +142,14 @@ export class DataTableController {
 	}
 
 	@Patch('/:dataTableId')
-	@ProjectScope('dataStore:update')
+	@ProjectScope('dataTable:update')
 	async updateDataTable(
 		req: AuthenticatedRequest<{ projectId: string }>,
 		_res: Response,
 		@Param('dataTableId') dataTableId: string,
 		@Body dto: UpdateDataTableDto,
 	) {
+		this.checkInstanceWriteAccess();
 		try {
 			return await this.dataTableService.updateDataTable(dataTableId, req.params.projectId, dto);
 		} catch (e: unknown) {
@@ -99,12 +166,13 @@ export class DataTableController {
 	}
 
 	@Delete('/:dataTableId')
-	@ProjectScope('dataStore:delete')
+	@ProjectScope('dataTable:delete')
 	async deleteDataTable(
 		req: AuthenticatedRequest<{ projectId: string }>,
 		_res: Response,
 		@Param('dataTableId') dataTableId: string,
 	) {
+		this.checkInstanceWriteAccess();
 		try {
 			return await this.dataTableService.deleteDataTable(dataTableId, req.params.projectId);
 		} catch (e: unknown) {
@@ -119,7 +187,7 @@ export class DataTableController {
 	}
 
 	@Get('/:dataTableId/columns')
-	@ProjectScope('dataStore:read')
+	@ProjectScope('dataTable:read')
 	async getColumns(
 		req: AuthenticatedRequest<{ projectId: string }>,
 		_res: Response,
@@ -139,54 +207,39 @@ export class DataTableController {
 	}
 
 	@Post('/:dataTableId/columns')
-	@ProjectScope('dataStore:update')
+	@ProjectScope('dataTable:update')
 	async addColumn(
 		req: AuthenticatedRequest<{ projectId: string }>,
 		_res: Response,
 		@Param('dataTableId') dataTableId: string,
 		@Body dto: AddDataTableColumnDto,
 	) {
+		this.checkInstanceWriteAccess();
 		try {
 			return await this.dataTableService.addColumn(dataTableId, req.params.projectId, dto);
 		} catch (e: unknown) {
-			if (e instanceof DataTableNotFoundError) {
-				throw new NotFoundError(e.message);
-			} else if (
-				e instanceof DataTableColumnNameConflictError ||
-				e instanceof DataTableSystemColumnNameConflictError
-			) {
-				throw new ConflictError(e.message);
-			} else if (e instanceof Error) {
-				throw new InternalServerError(e.message, e);
-			} else {
-				throw e;
-			}
+			this.handleDataTableColumnOperationError(e);
 		}
 	}
 
 	@Delete('/:dataTableId/columns/:columnId')
-	@ProjectScope('dataStore:update')
+	@ProjectScope('dataTable:update')
 	async deleteColumn(
 		req: AuthenticatedRequest<{ projectId: string }>,
 		_res: Response,
 		@Param('dataTableId') dataTableId: string,
 		@Param('columnId') columnId: string,
 	) {
+		this.checkInstanceWriteAccess();
 		try {
 			return await this.dataTableService.deleteColumn(dataTableId, req.params.projectId, columnId);
 		} catch (e: unknown) {
-			if (e instanceof DataTableNotFoundError || e instanceof DataTableColumnNotFoundError) {
-				throw new NotFoundError(e.message);
-			} else if (e instanceof Error) {
-				throw new InternalServerError(e.message, e);
-			} else {
-				throw e;
-			}
+			this.handleDataTableColumnOperationError(e);
 		}
 	}
 
 	@Patch('/:dataTableId/columns/:columnId/move')
-	@ProjectScope('dataStore:update')
+	@ProjectScope('dataTable:update')
 	async moveColumn(
 		req: AuthenticatedRequest<{ projectId: string }>,
 		_res: Response,
@@ -194,6 +247,7 @@ export class DataTableController {
 		@Param('columnId') columnId: string,
 		@Body dto: MoveDataTableColumnDto,
 	) {
+		this.checkInstanceWriteAccess();
 		try {
 			return await this.dataTableService.moveColumn(
 				dataTableId,
@@ -202,20 +256,34 @@ export class DataTableController {
 				dto,
 			);
 		} catch (e: unknown) {
-			if (e instanceof DataTableNotFoundError || e instanceof DataTableColumnNotFoundError) {
-				throw new NotFoundError(e.message);
-			} else if (e instanceof DataTableValidationError) {
-				throw new BadRequestError(e.message);
-			} else if (e instanceof Error) {
-				throw new InternalServerError(e.message, e);
-			} else {
-				throw e;
-			}
+			this.handleDataTableColumnOperationError(e);
+		}
+	}
+
+	@Patch('/:dataTableId/columns/:columnId/rename')
+	@ProjectScope('dataTable:update')
+	async renameColumn(
+		req: AuthenticatedRequest<{ projectId: string }>,
+		_res: Response,
+		@Param('dataTableId') dataTableId: string,
+		@Param('columnId') columnId: string,
+		@Body dto: RenameDataTableColumnDto,
+	) {
+		this.checkInstanceWriteAccess();
+		try {
+			return await this.dataTableService.renameColumn(
+				dataTableId,
+				req.params.projectId,
+				columnId,
+				dto,
+			);
+		} catch (e: unknown) {
+			this.handleDataTableColumnOperationError(e);
 		}
 	}
 
 	@Get('/:dataTableId/rows')
-	@ProjectScope('dataStore:readRow')
+	@ProjectScope('dataTable:readRow')
 	async getDataTableRows(
 		req: AuthenticatedRequest<{ projectId: string }>,
 		_res: Response,
@@ -239,6 +307,38 @@ export class DataTableController {
 		}
 	}
 
+	@Get('/:dataTableId/download-csv')
+	@ProjectScope('dataTable:readRow')
+	async downloadDataTableCsv(
+		req: AuthenticatedRequest<{ projectId: string; dataTableId: string }>,
+		_res: Response,
+		@Query query: DownloadDataTableCsvQueryDto,
+	) {
+		try {
+			const { projectId, dataTableId } = req.params;
+
+			// Generate CSV content - this will validate that the table exists
+			const { csvContent, dataTableName } = await this.dataTableService.generateDataTableCsv(
+				dataTableId,
+				projectId,
+				query.includeSystemColumns,
+			);
+
+			return {
+				csvContent,
+				dataTableName,
+			};
+		} catch (e: unknown) {
+			if (e instanceof DataTableNotFoundError) {
+				throw new NotFoundError(e.message);
+			} else if (e instanceof Error) {
+				throw new InternalServerError(e.message, e);
+			} else {
+				throw e;
+			}
+		}
+	}
+
 	/**
 	 * @returns the IDs of the inserted rows
 	 */
@@ -249,13 +349,14 @@ export class DataTableController {
 		dto: AddDataTableRowsDto & { returnType?: T },
 	): Promise<Array<T extends true ? DataTableRowReturn : Pick<DataTableRowReturn, 'id'>>>;
 	@Post('/:dataTableId/insert')
-	@ProjectScope('dataStore:writeRow')
+	@ProjectScope('dataTable:writeRow')
 	async appendDataTableRows(
 		req: AuthenticatedRequest<{ projectId: string }>,
 		_res: Response,
 		@Param('dataTableId') dataTableId: string,
 		@Body dto: AddDataTableRowsDto,
 	) {
+		this.checkInstanceWriteAccess();
 		try {
 			return await this.dataTableService.insertRows(
 				dataTableId,
@@ -276,44 +377,53 @@ export class DataTableController {
 		}
 	}
 
+	@Post('/:dataTableId/import-csv')
+	@ProjectScope('dataTable:writeRow')
+	async importCsvToDataTable(
+		req: AuthenticatedRequest<{ projectId: string }>,
+		_res: Response,
+		@Param('dataTableId') dataTableId: string,
+		@Body dto: ImportCsvToDataTableDto,
+	) {
+		this.checkInstanceWriteAccess();
+		try {
+			return await this.dataTableService.importCsvToExistingTable(
+				dataTableId,
+				req.params.projectId,
+				dto.fileId,
+			);
+		} catch (e: unknown) {
+			if (e instanceof DataTableNotFoundError) {
+				throw new NotFoundError(e.message);
+			} else if (e instanceof DataTableValidationError) {
+				throw new BadRequestError(e.message);
+			} else if (e instanceof FileUploadError) {
+				throw new BadRequestError(e.message);
+			} else if (e instanceof Error) {
+				throw new InternalServerError(e.message, e);
+			} else {
+				throw e;
+			}
+		}
+	}
+
 	@Post('/:dataTableId/upsert')
-	@ProjectScope('dataStore:writeRow')
+	@ProjectScope('dataTable:writeRow')
 	async upsertDataTableRow(
 		req: AuthenticatedRequest<{ projectId: string }>,
 		_res: Response,
 		@Param('dataTableId') dataTableId: string,
 		@Body dto: UpsertDataTableRowDto,
 	) {
+		this.checkInstanceWriteAccess();
+		await assertRowReadAccessIfReturningRows(req.user, dataTableId, dto);
 		try {
-			// because of strict overloads, we need separate paths
-			const dryRun = dto.dryRun;
-			if (dryRun) {
-				return await this.dataTableService.upsertRow(
-					dataTableId,
-					req.params.projectId,
-					dto,
-					true, // we want to always return data for dry runs
-					dryRun,
-				);
-			}
-
-			const returnData = dto.returnData;
-			if (returnData) {
-				return await this.dataTableService.upsertRow(
-					dataTableId,
-					req.params.projectId,
-					dto,
-					returnData,
-					dryRun,
-				);
-			}
-
 			return await this.dataTableService.upsertRow(
 				dataTableId,
 				req.params.projectId,
 				dto,
-				returnData,
-				dryRun,
+				dto.returnData,
+				dto.dryRun,
 			);
 		} catch (e: unknown) {
 			if (e instanceof DataTableNotFoundError) {
@@ -329,43 +439,22 @@ export class DataTableController {
 	}
 
 	@Patch('/:dataTableId/rows')
-	@ProjectScope('dataStore:writeRow')
+	@ProjectScope('dataTable:writeRow')
 	async updateDataTableRows(
 		req: AuthenticatedRequest<{ projectId: string }>,
 		_res: Response,
 		@Param('dataTableId') dataTableId: string,
 		@Body dto: UpdateDataTableRowDto,
 	) {
+		this.checkInstanceWriteAccess();
+		await assertRowReadAccessIfReturningRows(req.user, dataTableId, dto);
 		try {
-			// because of strict overloads, we need separate paths
-			const dryRun = dto.dryRun;
-			if (dryRun) {
-				return await this.dataTableService.updateRows(
-					dataTableId,
-					req.params.projectId,
-					dto,
-					true, // we want to always return data for dry runs
-					dryRun,
-				);
-			}
-
-			const returnData = dto.returnData;
-			if (returnData) {
-				return await this.dataTableService.updateRows(
-					dataTableId,
-					req.params.projectId,
-					dto,
-					returnData,
-					dryRun,
-				);
-			}
-
 			return await this.dataTableService.updateRows(
 				dataTableId,
 				req.params.projectId,
 				dto,
-				returnData,
-				dryRun,
+				dto.returnData,
+				dto.dryRun,
 			);
 		} catch (e: unknown) {
 			if (e instanceof DataTableNotFoundError) {
@@ -381,19 +470,22 @@ export class DataTableController {
 	}
 
 	@Delete('/:dataTableId/rows')
-	@ProjectScope('dataStore:writeRow')
+	@ProjectScope('dataTable:writeRow')
 	async deleteDataTableRows(
 		req: AuthenticatedRequest<{ projectId: string }>,
 		_res: Response,
 		@Param('dataTableId') dataTableId: string,
 		@Query dto: DeleteDataTableRowsDto,
 	) {
+		this.checkInstanceWriteAccess();
+		await assertRowReadAccessIfReturningRows(req.user, dataTableId, dto);
 		try {
 			return await this.dataTableService.deleteRows(
 				dataTableId,
 				req.params.projectId,
 				dto,
 				dto.returnData,
+				dto.dryRun,
 			);
 		} catch (e: unknown) {
 			if (e instanceof DataTableNotFoundError) {

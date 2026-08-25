@@ -7,6 +7,12 @@
         "amountMicros": {
             "type": "string"
         },
+        "averageCost": {
+            "type": "number"
+        },
+        "averageCpm": {
+            "type": "number"
+        },
         "costMicros": {
             "type": "string"
         },
@@ -37,9 +43,9 @@
         "status": {
             "type": "string"
         },
-        "videoViews": {
+        "videoTrueviewViews": {
             "type": "string"
         }
     },
-    "version": 5
+    "version": 7
 }

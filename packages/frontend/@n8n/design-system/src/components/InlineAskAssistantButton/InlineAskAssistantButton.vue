@@ -11,6 +11,8 @@ interface Props {
 	size?: 'small' | 'medium';
 	static?: boolean;
 	asked?: boolean;
+	/** Overrides the default "n8n AI" label (e.g. "Ask AI Assistant"). */
+	label?: string;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -56,22 +58,22 @@ const onClick = () => {
 		<div :style="{ padding: sizes[size].padding }">
 			<AssistantIcon :size="size" :class="$style.icon" :theme="asked ? 'disabled' : 'default'" />
 			<span v-if="asked">{{ t('inlineAskAssistantButton.asked') }}</span>
-			<AssistantText v-else :size="size" :text="t('askAssistantButton.askAssistant')" />
+			<AssistantText v-else :size="size" :text="label ?? t('askAssistantButton.askAssistant')" />
 		</div>
 	</button>
 </template>
 
 <style lang="scss" module>
 .button {
-	border-radius: var(--border-radius-base);
+	border-radius: var(--radius);
 	position: relative;
 	border: 1px solid transparent;
 	padding: 0;
 	overflow: hidden;
 
 	background:
-		var(--color-askAssistant-button-background-gradient) padding-box,
-		var(--color-assistant-highlight-gradient) border-box;
+		var(--assistant--button--color--background--gradient) padding-box,
+		var(--assistant--color--highlight-gradient) border-box;
 
 	> div {
 		height: 100%;
@@ -86,32 +88,32 @@ const onClick = () => {
 	&:hover {
 		cursor: pointer;
 		background:
-			var(--color-askAssistant-button-background-gradient-hover) padding-box,
-			var(--color-assistant-highlight-reverse) border-box;
+			var(--assistant--button--color--background--gradient--hover) padding-box,
+			var(--assistant--color--highlight-gradient--reverse) border-box;
 
 		> div {
-			background: var(--color-assistant-inner-highlight-hover);
+			background: var(--assistant--button--color--background--hover);
 		}
 	}
 
 	&:active {
 		background:
-			var(--color-askAssistant-button-background-gradient-active) padding-box,
-			var(--color-assistant-highlight-reverse) border-box;
+			var(--assistant--button--color--background--gradient--active) padding-box,
+			var(--assistant--color--highlight-gradient--reverse) border-box;
 
 		> div {
-			background: var(--color-assistant-inner-highlight-active);
+			background: var(--assistant--button--color--background--active);
 		}
 	}
 }
 
 .asked {
 	cursor: not-allowed;
-	background: var(--color-foreground-base);
-	color: var(--color-text-light);
+	background: var(--color--foreground);
+	color: var(--color--text--tint-1);
 }
 
 .icon {
-	margin-right: var(--spacing-3xs);
+	margin-right: var(--spacing--3xs);
 }
 </style>

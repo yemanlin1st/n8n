@@ -1,8 +1,15 @@
-import { createTeamProject, linkUserToProject, testDb, testModules } from '@n8n/backend-test-utils';
+import {
+	createTeamProject,
+	linkUserToProject,
+	mockInstance,
+	testDb,
+	testModules,
+} from '@n8n/backend-test-utils';
 import { GlobalConfig } from '@n8n/config';
 import { GLOBAL_MEMBER_ROLE, GLOBAL_OWNER_ROLE, type Project, type User } from '@n8n/db';
 import { Container } from '@n8n/di';
 
+import { Telemetry } from '@/telemetry';
 import { createUser } from '@test-integration/db/users';
 
 import { DataTableSizeValidator } from '../data-table-size-validator.service';
@@ -11,6 +18,7 @@ import { DataTableService } from '../data-table.service';
 import { DataTableValidationError } from '../errors/data-table-validation.error';
 
 beforeAll(async () => {
+	mockInstance(Telemetry);
 	await testModules.loadModules(['data-table']);
 	await testDb.init();
 });
@@ -56,7 +64,7 @@ describe('Data Table Size Tests', () => {
 				columns: [{ name: 'data', type: 'string' }],
 			});
 
-			const mockFindDataTablesSize = jest
+			const mockFindDataTablesSize = vi
 				.spyOn(dataTableRepository, 'findDataTablesSize')
 				.mockResolvedValue({ totalBytes: maxSize + 1, dataTables: {} });
 
@@ -82,7 +90,7 @@ describe('Data Table Size Tests', () => {
 			});
 
 			// Now mock the size check to be over limit
-			const mockFindDataTablesSize = jest
+			const mockFindDataTablesSize = vi
 				.spyOn(dataTableRepository, 'findDataTablesSize')
 				.mockResolvedValue({ totalBytes: maxSize + 1, dataTables: {} });
 
@@ -111,7 +119,7 @@ describe('Data Table Size Tests', () => {
 				columns: [{ name: 'data', type: 'string' }],
 			});
 
-			const mockFindDataTablesSize = jest
+			const mockFindDataTablesSize = vi
 				.spyOn(dataTableRepository, 'findDataTablesSize')
 				.mockResolvedValue({ totalBytes: maxSize + 1, dataTables: {} });
 
@@ -310,7 +318,7 @@ describe('Data Table Size Tests', () => {
 
 			await dataTableService.insertRows(dataTable.id, project1.id, [{ data: 'test' }]);
 
-			const mockFindDataTablesSize = jest.spyOn(dataTableRepository, 'findDataTablesSize');
+			const mockFindDataTablesSize = vi.spyOn(dataTableRepository, 'findDataTablesSize');
 
 			// ACT & ASSERT
 			// First call - regular user sees no data tables (filtered from global cache)
@@ -340,8 +348,8 @@ describe('Data Table Size Tests', () => {
 
 			await dataTableService.insertRows(dataTable.id, project1.id, [{ data: 'test' }]);
 
-			const mockGetCachedSizeData = jest.spyOn(dataTableSizeValidator, 'getCachedSizeData');
-			const mockFindDataTablesSize = jest.spyOn(dataTableRepository, 'findDataTablesSize');
+			const mockGetCachedSizeData = vi.spyOn(dataTableSizeValidator, 'getCachedSizeData');
+			const mockFindDataTablesSize = vi.spyOn(dataTableRepository, 'findDataTablesSize');
 
 			// ACT
 			// Fetch data (uses global cache)
@@ -372,8 +380,8 @@ describe('Data Table Size Tests', () => {
 				columns: [{ name: 'data', type: 'string' }],
 			});
 
-			const mockReset = jest.spyOn(dataTableSizeValidator, 'reset');
-			const mockFindDataTablesSize = jest.spyOn(dataTableRepository, 'findDataTablesSize');
+			const mockReset = vi.spyOn(dataTableSizeValidator, 'reset');
+			const mockFindDataTablesSize = vi.spyOn(dataTableRepository, 'findDataTablesSize');
 
 			// ACT & ASSERT
 			const result1 = await dataTableService.getDataTablesSize(owner);

@@ -7,10 +7,6 @@ import type { Locator, Page } from '@playwright/test';
 export class ResourceCards {
 	constructor(private page: Page) {}
 
-	getResourcesListWrapper(): Locator {
-		return this.page.getByTestId('resources-list-wrapper');
-	}
-
 	getFolders(): Locator {
 		return this.page.getByTestId('folder-card');
 	}
@@ -23,10 +19,6 @@ export class ResourceCards {
 		return this.page.getByTestId('resources-list-item');
 	}
 
-	getDataStores(): Locator {
-		return this.page.getByTestId('data-store-card');
-	}
-
 	getFolder(name: string): Locator {
 		return this.page.locator(`[data-test-id="folder-card"][data-resourcename="${name}"]`);
 	}
@@ -35,14 +27,18 @@ export class ResourceCards {
 		return this.getWorkflows().filter({ hasText: name });
 	}
 
+	getWorkflowCardText(name: string, text: string): Locator {
+		return this.getWorkflow(name).getByText(text);
+	}
+
 	getCredential(name: string): Locator {
 		return this.getCredentials().filter({
 			has: this.page.getByTestId('card-content').locator('h2').filter({ hasText: name }),
 		});
 	}
 
-	getDataStore(name: string): Locator {
-		return this.page.getByTestId('data-store-card-name').filter({ hasText: name });
+	getCredentialGlobalBadge(name: string): Locator {
+		return this.getCredential(name).getByTestId('credential-global-badge');
 	}
 
 	getCardActionToggle(card: Locator): Locator {
@@ -73,5 +69,13 @@ export class ResourceCards {
 	async deleteFolder(folderName: string): Promise<void> {
 		const folderCard = this.getFolder(folderName);
 		await this.clickCardAction(folderCard, 'delete');
+	}
+
+	async clickWorkflowCard(workflowName: string): Promise<void> {
+		await this.getWorkflow(workflowName).getByTestId('card-content').click();
+	}
+
+	async clickCredentialCard(credentialName: string): Promise<void> {
+		await this.getCredential(credentialName).getByTestId('card-content').click();
 	}
 }

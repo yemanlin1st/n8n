@@ -4,6 +4,7 @@ import type {
 	DeleteDataTableRowsDto,
 	ListDataTableContentQueryDto,
 	MoveDataTableColumnDto,
+	RenameDataTableColumnDto,
 	DataTableListOptions,
 	UpsertDataTableRowDto,
 	UpdateDataTableDto,
@@ -12,6 +13,8 @@ import type {
 import { Logger } from '@n8n/backend-common';
 import { ProjectRelationRepository, type User } from '@n8n/db';
 import { Service } from '@n8n/di';
+import { hasGlobalScope, type Scope } from '@n8n/permissions';
+import { In, type EntityManager } from '@n8n/typeorm';
 import { DateTime } from 'luxon';
 import type {
 	DataTableColumnJsType,
@@ -28,12 +31,15 @@ import type {
 } from 'n8n-workflow';
 import { DATA_TABLE_SYSTEM_COLUMN_TYPE_MAP, validateFieldType } from 'n8n-workflow';
 
+import { EventService } from '@/events/event.service';
 import { RoleService } from '@/services/role.service';
 
 import { DataTableColumn } from './data-table-column.entity';
 import { DataTableColumnRepository } from './data-table-column.repository';
+import { DataTableCsvImportService } from './data-table-csv-import.service';
 import { DataTableRowsRepository } from './data-table-rows.repository';
 import { DataTableSizeValidator } from './data-table-size-validator.service';
+import type { DataTable } from './data-table.entity';
 import { DataTableRepository } from './data-table.repository';
 import { columnTypeToFieldType } from './data-table.types';
 import { DataTableColumnNotFoundError } from './errors/data-table-column-not-found.error';
@@ -52,6 +58,8 @@ export class DataTableService {
 		private readonly dataTableSizeValidator: DataTableSizeValidator,
 		private readonly projectRelationRepository: ProjectRelationRepository,
 		private readonly roleService: RoleService,
+		private readonly csvImportService: DataTableCsvImportService,
+		private readonly eventService: EventService,
 	) {
 		this.logger = this.logger.scoped('data-table');
 	}
@@ -59,14 +67,118 @@ export class DataTableService {
 	async start() {}
 	async shutdown() {}
 
-	async createDataTable(projectId: string, dto: CreateDataTableDto) {
+	async getProjectIdForDataTable(dataTableId: string): Promise<string> {
+		const dataTable = await this.dataTableRepository.findOne({
+			select: ['projectId'],
+			where: { id: dataTableId },
+		});
+
+		if (!dataTable) {
+			throw new DataTableNotFoundError(dataTableId);
+		}
+
+		return dataTable.projectId;
+	}
+
+	/**
+	 * `id` is package-import-only: it keeps the id the table had on the exporting
+	 * instance (mirrors `FolderService.createFolder`). REST callers never pass it —
+	 * the public create endpoint always mints a fresh id.
+	 */
+	async createDataTable(projectId: string, dto: CreateDataTableDto, id?: string) {
+		if (dto.fileId && dto.columns.length === 0) {
+			throw new DataTableValidationError(
+				'At least one column must be included when importing from CSV',
+			);
+		}
+
 		await this.validateUniqueName(dto.name, projectId);
 
-		const result = await this.dataTableRepository.createDataTable(projectId, dto.name, dto.columns);
+		const result = await this.dataTableRepository.createDataTable(
+			projectId,
+			dto.name,
+			dto.columns,
+			undefined,
+			id,
+		);
+
+		if (dto.fileId) {
+			try {
+				const tableColumns = await this.getColumns(result.id, projectId);
+				const rows = await this.csvImportService.buildRowsForNewTable(
+					dto.fileId,
+					dto.hasHeaders ?? true,
+					tableColumns,
+					dto.columns,
+				);
+
+				if (rows.length > 0) {
+					await this.insertRows(result.id, projectId, rows);
+				}
+			} catch (error) {
+				await this.deleteDataTable(result.id, projectId);
+				throw error;
+			} finally {
+				await this.csvImportService.cleanupFile(dto.fileId);
+			}
+		}
 
 		this.dataTableSizeValidator.reset();
 
 		return result;
+	}
+
+	/**
+	 * Instance-wide id lookup (with columns) used by package import: same-project
+	 * hits are match candidates, cross-project hits are id conflicts.
+	 * Authorization is the import flow's concern.
+	 */
+	async findDataTablesByIds(dataTableIds: string[]): Promise<DataTable[]> {
+		if (dataTableIds.length === 0) return [];
+
+		return await this.dataTableRepository.find({
+			where: { id: In(dataTableIds) },
+			relations: { columns: true },
+		});
+	}
+
+	/** Project-scoped name lookup used by package import to detect name conflicts before creating tables. */
+	async findDataTablesByNamesInProject(
+		projectId: string,
+		names: string[],
+	): Promise<Array<Pick<DataTable, 'id' | 'name'>>> {
+		if (names.length === 0) return [];
+
+		return await this.dataTableRepository.find({
+			select: ['id', 'name'],
+			where: { projectId, name: In(names) },
+		});
+	}
+
+	async importCsvToExistingTable(
+		dataTableId: string,
+		projectId: string,
+		fileId: string,
+	): Promise<{ importedRowCount: number; systemColumnsIgnored: string[] }> {
+		await this.validateDataTableSize();
+		await this.validateDataTableExists(dataTableId, projectId);
+
+		try {
+			const tableColumns = await this.getColumns(dataTableId, projectId);
+			const { rows, systemColumnsIgnored } =
+				await this.csvImportService.validateAndBuildRowsForExistingTable(fileId, tableColumns);
+
+			if (rows.length > 0) {
+				await this.insertRows(dataTableId, projectId, rows);
+			}
+
+			return {
+				importedRowCount: rows.length,
+				systemColumnsIgnored,
+			};
+		} finally {
+			await this.csvImportService.cleanupFile(fileId);
+		}
 	}
 
 	// Updates data table properties (currently limited to renaming)
@@ -79,14 +191,27 @@ export class DataTableService {
 		return true;
 	}
 
-	async transferDataTablesByProjectId(fromProjectId: string, toProjectId: string) {
-		return await this.dataTableRepository.transferDataTableByProjectId(fromProjectId, toProjectId);
+	async transferDataTablesByProjectId(
+		fromProjectId: string,
+		toProjectId: string,
+		trx?: EntityManager,
+	) {
+		return await this.dataTableRepository.transferDataTableByProjectId(
+			fromProjectId,
+			toProjectId,
+			trx,
+		);
 	}
 
 	async deleteDataTableByProjectId(projectId: string) {
+		const tables = await this.dataTableRepository.findBy({ projectId });
+
 		const result = await this.dataTableRepository.deleteDataTableByProjectId(projectId);
 
 		if (result) {
+			for (const table of tables) {
+				this.eventService.emit('data-table-deleted', { dataTableId: table.id, projectId });
+			}
 			this.dataTableSizeValidator.reset();
 		}
 
@@ -107,6 +232,7 @@ export class DataTableService {
 		await this.validateDataTableExists(dataTableId, projectId);
 
 		await this.dataTableRepository.deleteDataTable(dataTableId);
+		this.eventService.emit('data-table-deleted', { dataTableId, projectId });
 
 		this.dataTableSizeValidator.reset();
 
@@ -116,7 +242,11 @@ export class DataTableService {
 	async addColumn(dataTableId: string, projectId: string, dto: AddDataTableColumnDto) {
 		await this.validateDataTableExists(dataTableId, projectId);
 
-		return await this.dataTableColumnRepository.addColumn(dataTableId, dto);
+		const result = await this.dataTableColumnRepository.addColumn(dataTableId, dto);
+
+		await this.dataTableRepository.touchUpdatedAt(dataTableId);
+
+		return result;
 	}
 
 	async moveColumn(
@@ -139,7 +269,21 @@ export class DataTableService {
 
 		await this.dataTableColumnRepository.deleteColumn(dataTableId, existingColumn);
 
+		await this.dataTableRepository.touchUpdatedAt(dataTableId);
+
 		return true;
+	}
+
+	async renameColumn(
+		dataTableId: string,
+		projectId: string,
+		columnId: string,
+		dto: RenameDataTableColumnDto,
+	) {
+		await this.validateDataTableExists(dataTableId, projectId);
+		const existingColumn = await this.validateColumnExists(dataTableId, columnId);
+
+		return await this.dataTableColumnRepository.renameColumn(dataTableId, existingColumn, dto.name);
 	}
 
 	async getManyAndCount(options: DataTableListOptions) {
@@ -155,12 +299,12 @@ export class DataTableService {
 
 		return await this.dataTableColumnRepository.manager.transaction(async (em) => {
 			const columns = await this.dataTableColumnRepository.getColumns(dataTableId, em);
-			if (dto.filter) {
-				this.validateAndTransformFilters(dto.filter, columns);
-			}
+			const transformedDto = dto.filter
+				? { ...dto, filter: this.validateAndTransformFilters(dto.filter, columns) }
+				: dto;
 			const result = await this.dataTableRowsRepository.getManyAndCount(
 				dataTableId,
-				dto,
+				transformedDto,
 				columns,
 				em,
 			);
@@ -175,6 +319,20 @@ export class DataTableService {
 		await this.validateDataTableExists(dataTableId, projectId);
 
 		return await this.dataTableColumnRepository.getColumns(dataTableId);
+	}
+
+	async getColumnById({
+		projectId,
+		dataTableId,
+		columnId,
+	}: {
+		projectId: string;
+		dataTableId: string;
+		columnId: string;
+	}) {
+		await this.validateDataTableExists(dataTableId, projectId);
+
+		return await this.dataTableColumnRepository.getColumnByIdOrFail(dataTableId, columnId);
 	}
 
 	async insertRows<T extends DataTableInsertRowsReturnType = 'count'>(
@@ -194,11 +352,11 @@ export class DataTableService {
 
 		const result = await this.dataTableColumnRepository.manager.transaction(async (trx) => {
 			const columns = await this.dataTableColumnRepository.getColumns(dataTableId, trx);
-			this.validateRowsWithColumns(rows, columns);
+			const transformedRows = this.validateAndTransformRows(rows, columns);
 
 			return await this.dataTableRowsRepository.insertRows(
 				dataTableId,
-				rows,
+				transformedRows,
 				columns,
 				returnType,
 				trx,
@@ -207,10 +365,12 @@ export class DataTableService {
 
 		this.dataTableSizeValidator.reset();
 
+		await this.dataTableRepository.touchUpdatedAt(dataTableId);
+
 		return result;
 	}
 
-	async upsertRow<T extends boolean | undefined>(
+	async upsertRow(
 		dataTableId: string,
 		projectId: string,
 		dto: Omit<UpsertDataTableRowDto, 'returnData' | 'dryRun'>,
@@ -235,6 +395,13 @@ export class DataTableService {
 		dataTableId: string,
 		projectId: string,
 		dto: Omit<UpsertDataTableRowDto, 'returnData' | 'dryRun'>,
+		returnData: boolean,
+		dryRun: boolean,
+	): Promise<DataTableRowReturn[] | DataTableRowReturnWithState[] | true>;
+	async upsertRow(
+		dataTableId: string,
+		projectId: string,
+		dto: Omit<UpsertDataTableRowDto, 'returnData' | 'dryRun'>,
 		returnData: boolean = false,
 		dryRun: boolean = false,
 	) {
@@ -243,13 +410,13 @@ export class DataTableService {
 
 		const result = await this.dataTableColumnRepository.manager.transaction(async (trx) => {
 			const columns = await this.dataTableColumnRepository.getColumns(dataTableId, trx);
-			this.validateUpdateParams(dto, columns);
+			const { data, filter } = this.validateAndTransformUpdateParams(dto, columns);
 
 			if (dryRun) {
 				return await this.dataTableRowsRepository.dryRunUpsertRow(
 					dataTableId,
-					dto.data,
-					dto.filter,
+					data,
+					filter,
 					columns,
 					trx,
 				);
@@ -257,8 +424,8 @@ export class DataTableService {
 
 			const updated = await this.dataTableRowsRepository.updateRows(
 				dataTableId,
-				dto.data,
-				dto.filter,
+				data,
+				filter,
 				columns,
 				true,
 				trx,
@@ -271,7 +438,7 @@ export class DataTableService {
 			// No rows were updated, so insert a new one
 			const inserted = await this.dataTableRowsRepository.insertRows(
 				dataTableId,
-				[dto.data],
+				[data],
 				columns,
 				returnData ? 'all' : 'id',
 				trx,
@@ -281,15 +448,17 @@ export class DataTableService {
 
 		if (!dryRun) {
 			this.dataTableSizeValidator.reset();
+
+			await this.dataTableRepository.touchUpdatedAt(dataTableId);
 		}
 
 		return result;
 	}
 
-	validateUpdateParams(
+	validateAndTransformUpdateParams(
 		{ filter, data }: Pick<UpdateDataTableRowDto, 'filter' | 'data'>,
 		columns: DataTableColumn[],
-	) {
+	): { data: DataTableRow; filter: DataTableFilter } {
 		if (columns.length === 0) {
 			throw new DataTableValidationError(
 				'No columns found for this data table or data table not found',
@@ -303,11 +472,13 @@ export class DataTableService {
 			throw new DataTableValidationError('Data columns must not be empty');
 		}
 
-		this.validateRowsWithColumns([data], columns, false);
-		this.validateAndTransformFilters(filter, columns);
+		const [transformedData] = this.validateAndTransformRows([data], columns, false);
+		const transformedFilter = this.validateAndTransformFilters(filter, columns);
+
+		return { data: transformedData, filter: transformedFilter };
 	}
 
-	async updateRows<T extends boolean | undefined>(
+	async updateRows(
 		dataTableId: string,
 		projectId: string,
 		dto: Omit<UpdateDataTableRowDto, 'returnData' | 'dryRun'>,
@@ -332,6 +503,13 @@ export class DataTableService {
 		dataTableId: string,
 		projectId: string,
 		dto: Omit<UpdateDataTableRowDto, 'returnData' | 'dryRun'>,
+		returnData: boolean,
+		dryRun: boolean,
+	): Promise<DataTableRowReturn[] | DataTableRowReturnWithState[] | true>;
+	async updateRows(
+		dataTableId: string,
+		projectId: string,
+		dto: Omit<UpdateDataTableRowDto, 'returnData' | 'dryRun'>,
 		returnData: boolean = false,
 		dryRun: boolean = false,
 	) {
@@ -340,13 +518,13 @@ export class DataTableService {
 
 		const result = await this.dataTableColumnRepository.manager.transaction(async (trx) => {
 			const columns = await this.dataTableColumnRepository.getColumns(dataTableId, trx);
-			this.validateUpdateParams(dto, columns);
+			const { data, filter } = this.validateAndTransformUpdateParams(dto, columns);
 
 			if (dryRun) {
 				return await this.dataTableRowsRepository.dryRunUpdateRows(
 					dataTableId,
-					dto.data,
-					dto.filter,
+					data,
+					filter,
 					columns,
 					trx,
 				);
@@ -354,8 +532,8 @@ export class DataTableService {
 
 			return await this.dataTableRowsRepository.updateRows(
 				dataTableId,
-				dto.data,
-				dto.filter,
+				data,
+				filter,
 				columns,
 				returnData,
 				trx,
@@ -364,6 +542,8 @@ export class DataTableService {
 
 		if (!dryRun) {
 			this.dataTableSizeValidator.reset();
+
+			await this.dataTableRepository.touchUpdatedAt(dataTableId);
 		}
 
 		return result;
@@ -390,6 +570,13 @@ export class DataTableService {
 		returnData?: false,
 		dryRun?: false,
 	): Promise<true>;
+	async deleteRows(
+		dataTableId: string,
+		projectId: string,
+		dto: Omit<DeleteDataTableRowsDto, 'returnData' | 'dryRun'>,
+		returnData: boolean,
+		dryRun: boolean,
+	): Promise<DataTableRowReturn[] | true>;
 	async deleteRows(
 		dataTableId: string,
 		projectId: string,
@@ -408,12 +595,12 @@ export class DataTableService {
 				);
 			}
 
-			this.validateAndTransformFilters(dto.filter, columns);
+			const transformedFilter = this.validateAndTransformFilters(dto.filter, columns);
 
 			return await this.dataTableRowsRepository.deleteRows(
 				dataTableId,
 				columns,
-				dto.filter,
+				transformedFilter,
 				returnData,
 				dryRun,
 				trx,
@@ -422,16 +609,32 @@ export class DataTableService {
 
 		if (!dryRun) {
 			this.dataTableSizeValidator.reset();
+
+			await this.dataTableRepository.touchUpdatedAt(dataTableId);
 		}
 
 		return result;
 	}
 
-	private validateRowsWithColumns(
+	async clearRows(dataTableId: string, projectId: string): Promise<{ deletedCount: number }> {
+		await this.validateDataTableExists(dataTableId, projectId);
+
+		const result = await this.dataTableColumnRepository.manager.transaction(async (trx) => {
+			const clearResult = await this.dataTableRowsRepository.clearRows(dataTableId, trx);
+			await this.dataTableRepository.touchUpdatedAt(dataTableId, trx);
+			return clearResult;
+		});
+
+		this.dataTableSizeValidator.reset();
+		return result;
+	}
+
+	private validateAndTransformRows(
 		rows: DataTableRows,
 		columns: Array<{ name: string; type: DataTableColumnType }>,
 		includeSystemColumns = false,
-	): void {
+		skipDateTransform = false,
+	): DataTableRows {
 		// Include system columns like 'id' if requested
 		const allColumns = includeSystemColumns
 			? [
@@ -444,26 +647,38 @@ export class DataTableService {
 			: columns;
 		const columnNames = new Set(allColumns.map((x) => x.name));
 		const columnTypeMap = new Map(allColumns.map((x) => [x.name, x.type]));
-		for (const row of rows) {
+
+		return rows.map((row) => {
+			const transformedRow: DataTableRow = {};
 			const keys = Object.keys(row);
 			for (const key of keys) {
 				if (!columnNames.has(key)) {
 					throw new DataTableValidationError(`unknown column name '${key}'`);
 				}
-				this.validateCell(row, key, columnTypeMap);
+				transformedRow[key] = this.validateAndTransformCell(
+					row[key],
+					key,
+					columnTypeMap,
+					skipDateTransform,
+				);
 			}
-		}
+			return transformedRow;
+		});
 	}
 
-	private validateCell(row: DataTableRow, key: string, columnTypeMap: Map<string, string>) {
-		const cell = row[key];
-		if (cell === null) return;
+	private validateAndTransformCell(
+		cell: DataTableColumnJsType,
+		key: string,
+		columnTypeMap: Map<string, string>,
+		skipDateTransform = false,
+	): DataTableColumnJsType {
+		if (cell === null) return null;
 
 		const columnType = columnTypeMap.get(key);
-		if (!columnType) return;
+		if (!columnType) return cell;
 
 		const fieldType = columnTypeToFieldType[columnType];
-		if (!fieldType) return;
+		if (!fieldType) return cell;
 
 		const validationResult = validateFieldType(key, cell, fieldType, {
 			strict: false, // Allow type coercion (e.g., string numbers to numbers)
@@ -476,12 +691,14 @@ export class DataTableService {
 			);
 		}
 
-		// Special handling for date type to convert from luxon DateTime to ISO string
 		if (columnType === 'date') {
+			if (skipDateTransform && cell instanceof Date) {
+				return cell;
+			}
 			try {
-				const dateInISO = (validationResult.newValue as DateTime).toISO();
-				row[key] = dateInISO;
-				return;
+				// Convert to UTC to ensure consistent timezone handling
+				const dateInISO = (validationResult.newValue as DateTime).toUTC().toISO();
+				return dateInISO;
 			} catch {
 				throw new DataTableValidationError(
 					`value '${String(cell)}' does not match column type 'date'`,
@@ -489,10 +706,13 @@ export class DataTableService {
 			}
 		}
 
-		row[key] = validationResult.newValue as DataTableColumnJsType;
+		return validationResult.newValue as DataTableColumnJsType;
 	}
 
-	private async validateDataTableExists(dataTableId: string, projectId: string) {
+	/**
+	 * Performs no authorization — callers must pass an already-authorized `projectId`.
+	 */
+	async validateDataTableExists(dataTableId: string, projectId: string) {
 		const existingTable = await this.dataTableRepository.findOneBy({
 			id: dataTableId,
 			project: {
@@ -534,8 +754,9 @@ export class DataTableService {
 	private validateAndTransformFilters(
 		filterObject: DataTableFilter,
 		columns: DataTableColumn[],
-	): void {
-		this.validateRowsWithColumns(
+	): DataTableFilter {
+		// Skip date transformation for filters - TypeORM needs Date objects for parameterized queries
+		const transformedRows = this.validateAndTransformRows(
 			filterObject.filters.map((f) => {
 				return {
 					[f.columnName]: f.value,
@@ -543,34 +764,43 @@ export class DataTableService {
 			}),
 			columns,
 			true,
+			true,
 		);
 
-		for (const filter of filterObject.filters) {
+		const transformedFilters = filterObject.filters.map((filter, index) => {
+			const transformedValue = transformedRows[index][filter.columnName];
+
 			if (['like', 'ilike'].includes(filter.condition)) {
-				if (filter.value === null || filter.value === undefined) {
+				if (transformedValue === null || transformedValue === undefined) {
 					throw new DataTableValidationError(
 						`${filter.condition.toUpperCase()} filter value cannot be null or undefined`,
 					);
 				}
-				if (typeof filter.value !== 'string') {
+				if (typeof transformedValue !== 'string') {
 					throw new DataTableValidationError(
 						`${filter.condition.toUpperCase()} filter value must be a string`,
 					);
 				}
 
-				if (!filter.value.includes('%')) {
-					filter.value = `%${filter.value}%`;
-				}
+				const valueWithWildcards = transformedValue.includes('%')
+					? transformedValue
+					: `%${transformedValue}%`;
+
+				return { ...filter, value: valueWithWildcards };
 			}
 
 			if (['gt', 'gte', 'lt', 'lte'].includes(filter.condition)) {
-				if (filter.value === null || filter.value === undefined) {
+				if (transformedValue === null || transformedValue === undefined) {
 					throw new DataTableValidationError(
 						`${filter.condition.toUpperCase()} filter value cannot be null or undefined`,
 					);
 				}
 			}
-		}
+
+			return { ...filter, value: transformedValue };
+		});
+
+		return { ...filterObject, filters: transformedFilters };
 	}
 
 	private async validateDataTableSize() {
@@ -584,26 +814,180 @@ export class DataTableService {
 			async () => await this.dataTableRepository.findDataTablesSize(),
 		);
 
-		const roles = await this.roleService.rolesWithScope('project', ['dataStore:listProject']);
+		let dataTables: DataTableInfoById;
+		if (hasGlobalScope(user, 'dataTable:listProject')) {
+			dataTables = allSizeData.dataTables;
+		} else {
+			const roles = await this.roleService.rolesWithScope('project', ['dataTable:listProject']);
 
+			const accessibleProjectIds =
+				await this.projectRelationRepository.getAccessibleProjectsByRoles(user.id, roles);
+
+			const accessibleProjectIdsSet = new Set(accessibleProjectIds);
+
+			// Filter the cached data based on user's accessible projects
+			const accessibleDataTables: DataTableInfoById = Object.fromEntries(
+				Object.entries(allSizeData.dataTables).filter(([, dataTableInfo]) =>
+					accessibleProjectIdsSet.has(dataTableInfo.projectId),
+				),
+			);
+			dataTables = accessibleDataTables;
+		}
+
+		return {
+			totalBytes: allSizeData.totalBytes,
+			quotaStatus: this.dataTableSizeValidator.sizeToState(allSizeData.totalBytes),
+			dataTables,
+		};
+	}
+
+	async findDataTablesByIdsForUser(
+		dataTableIds: string[],
+		user: User,
+		scopes: Scope[],
+	): Promise<DataTable[]> {
+		if (dataTableIds.length === 0) return [];
+
+		if (hasGlobalScope(user, scopes, { mode: 'allOf' })) {
+			return await this.dataTableRepository.find({
+				where: { id: In(dataTableIds) },
+				relations: { columns: true, project: true },
+			});
+		}
+
+		const roles = await this.roleService.rolesWithScope('project', scopes);
 		const accessibleProjectIds = await this.projectRelationRepository.getAccessibleProjectsByRoles(
 			user.id,
 			roles,
 		);
 
-		const accessibleProjectIdsSet = new Set(accessibleProjectIds);
+		if (accessibleProjectIds.length === 0) return [];
 
-		// Filter the cached data based on user's accessible projects
-		const accessibleDataTables: DataTableInfoById = Object.fromEntries(
-			Object.entries(allSizeData.dataTables).filter(([, dataTableInfo]) =>
-				accessibleProjectIdsSet.has(dataTableInfo.projectId),
-			),
+		return await this.dataTableRepository.find({
+			where: { id: In(dataTableIds), projectId: In(accessibleProjectIds) },
+			relations: { columns: true, project: true },
+		});
+	}
+
+	async generateDataTableCsv(
+		dataTableId: string,
+		projectId: string,
+		includeSystemColumns = true,
+	): Promise<{ csvContent: string; dataTableName: string }> {
+		const dataTable = await this.validateDataTableExists(dataTableId, projectId);
+
+		const columns = await this.dataTableColumnRepository.getColumns(dataTableId);
+
+		const { data: rows } = await this.dataTableRowsRepository.getManyAndCount(
+			dataTableId,
+			{
+				skip: 0,
+			},
+			columns,
 		);
 
+		const csvContent = this.buildCsvContent(rows, columns, includeSystemColumns);
+
 		return {
-			totalBytes: allSizeData.totalBytes,
-			quotaStatus: this.dataTableSizeValidator.sizeToState(allSizeData.totalBytes),
-			dataTables: accessibleDataTables,
+			csvContent,
+			dataTableName: dataTable.name,
 		};
+	}
+
+	private buildCsvContent(
+		rows: DataTableRowReturn[],
+		columns: DataTableColumn[],
+		includeSystemColumns = true,
+	): string {
+		const sortedColumns = [...columns].sort((a, b) => a.index - b.index);
+
+		const userHeaders = sortedColumns.map((col) => col.name);
+		const headers = includeSystemColumns
+			? ['id', ...userHeaders, 'createdAt', 'updatedAt']
+			: userHeaders;
+
+		const csvRows: string[] = [headers.map((h) => this.escapeCsvValue(h)).join(',')];
+
+		for (const row of rows) {
+			const values: string[] = [];
+
+			if (includeSystemColumns) {
+				values.push(this.escapeCsvValue(row.id));
+			}
+
+			for (const column of sortedColumns) {
+				const value = row[column.name];
+				values.push(this.escapeCsvValue(this.formatValueForCsv(value, column.type)));
+			}
+
+			if (includeSystemColumns) {
+				values.push(this.escapeCsvValue(this.formatDateForCsv(row.createdAt)));
+				values.push(this.escapeCsvValue(this.formatDateForCsv(row.updatedAt)));
+			}
+
+			csvRows.push(values.join(','));
+		}
+
+		return csvRows.join('\n');
+	}
+
+	private formatValueForCsv(value: unknown, columnType: DataTableColumnType): string {
+		if (value === null || value === undefined) {
+			return '';
+		}
+
+		if (columnType === 'date') {
+			if (value instanceof Date || typeof value === 'string') {
+				return this.formatDateForCsv(value);
+			}
+		}
+
+		if (columnType === 'boolean') {
+			if (value === 1 || value === '1') {
+				return 'true';
+			}
+			if (value === 0 || value === '0') {
+				return 'false';
+			}
+			return String(value);
+		}
+
+		if (columnType === 'number') {
+			return String(value);
+		}
+
+		return String(value);
+	}
+
+	private formatDateForCsv(date: Date | string): string {
+		if (date instanceof Date) {
+			return date.toISOString();
+		}
+		// If it's already a string, try to parse and format
+		const parsed = new Date(date);
+		return !isNaN(parsed.getTime()) ? parsed.toISOString() : String(date);
+	}
+
+	private escapeCsvValue(value: unknown): string {
+		const str = String(value);
+
+		// RFC 4180 compliant escaping:
+		// - If value contains comma, quote, or newline, wrap in quotes
+		// - Also wrap if value has leading/trailing spaces to prevent trimming
+		// - Escape quotes by doubling them
+		const hasLeadingOrTrailingSpace =
+			str.length > 0 && (str[0] === ' ' || str[str.length - 1] === ' ');
+
+		if (
+			str.includes(',') ||
+			str.includes('"') ||
+			str.includes('\n') ||
+			str.includes('\r') ||
+			hasLeadingOrTrailingSpace
+		) {
+			return `"${str.replace(/"/g, '""')}"`;
+		}
+
+		return str;
 	}
 }
